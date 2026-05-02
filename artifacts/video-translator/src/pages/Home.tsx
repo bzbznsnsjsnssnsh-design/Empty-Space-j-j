@@ -209,6 +209,8 @@ export default function Home() {
   const jumpGraceRef        = useRef<number>(0);
   // Intended video time after sentence nav — used for rapid-click support
   const intendedVideoTimeRef = useRef<number>(-1);
+  // Absolute video time of the target sentence start — correctDrift waits until video reaches here
+  const targetSentenceVideoTimeRef = useRef<number>(-1);
 
   // ── state ─────────────────────────────────────────────────────────────────
   const [jobs,               setJobs]               = useState<Map<number, SegJob>>(new Map());
@@ -383,8 +385,19 @@ export default function Home() {
 
   // ── Correct audio drift ────────────────────────────────────────────────────
   const correctDrift = useCallback((videoTime: number) => {
-    // Skip correction briefly after a sentence-nav jump to avoid fighting the new position
+    // Phase 1: hard block for the first 700ms after a sentence nav jump
     if (Date.now() < jumpGraceRef.current) return;
+
+    // Phase 2: block until the video actually arrives at the target sentence start.
+    // YouTube always seeks to the nearest keyframe which may be BEFORE the target.
+    // If we allow correction while video is still in the previous sentence range,
+    // correctDrift will move audio BACK to the previous sentence → repetition bug.
+    if (targetSentenceVideoTimeRef.current >= 0) {
+      // Allow a small tolerance (0.3s) so we don't wait for exact position
+      if (videoTime < targetSentenceVideoTimeRef.current - 0.3) return;
+      // Video has arrived — clear the guard so normal drift correction resumes
+      targetSentenceVideoTimeRef.current = -1;
+    }
 
     const audio = audioRef.current;
     const seg   = playingSegRef.current;
@@ -442,20 +455,29 @@ export default function Home() {
       audio.play().catch(() => {});
     }
 
-    // ── 2. Suppress drift correction for 700ms so it doesn't fight us ─────
+    // ── 2. Suppress drift correction for 700ms (phase 1 grace) ───────────
     jumpGraceRef.current = Date.now() + 700;
 
-    // ── 3. Remember intended target for rapid-click stacking ───────────────
+    // ── 3. Phase 2: block correctDrift until video actually reaches target ─
+    // YouTube snaps to keyframe which may be BEFORE absoluteVideoTime.
+    // correctDrift would then map that earlier video position back to the
+    // PREVIOUS sentence's audio position, causing repetition.
+    // We clear this guard in correctDrift once videoTime >= absoluteVideoTime - 0.3.
+    targetSentenceVideoTimeRef.current = absoluteVideoTime;
+    // Safety cleanup in case video never reaches target (e.g. user pauses)
+    setTimeout(() => { targetSentenceVideoTimeRef.current = -1; }, 4000);
+
+    // ── 4. Remember intended target for rapid-click stacking ───────────────
     intendedVideoTimeRef.current = absoluteVideoTime;
     setTimeout(() => { intendedVideoTimeRef.current = -1; }, 800);
 
-    // ── 4. Tell sync loop this is a sentence-nav seek (audio already handled)
+    // ── 5. Tell sync loop this is a sentence-nav seek (audio already handled)
     isSentenceNavRef.current = true;
     // Safety reset: if the jump is < SEEK_JUMP_THRESH the sync loop won't detect
     // a seek and isSentenceNavRef would stay true forever — reset it after grace period.
     setTimeout(() => { isSentenceNavRef.current = false; }, 900);
 
-    // ── 5. Seek the YouTube video ──────────────────────────────────────────
+    // ── 6. Seek the YouTube video ──────────────────────────────────────────
     yt.seekTo(absoluteVideoTime, true);
   }, [cancelPendingLoad]);
 
