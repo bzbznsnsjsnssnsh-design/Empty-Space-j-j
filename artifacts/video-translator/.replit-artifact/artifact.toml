@@ -14,8 +14,12 @@ name = "web"
 paths = [ "/" ]
 localPort = 5000
 
+[services.env]
+PORT = "5000"
+BASE_PATH = "/"
+
 [services.development]
-run = "PORT=5000 BASE_PATH=/ pnpm --filter @workspace/video-translator run dev"
+run = "pnpm --filter @workspace/video-translator run dev"
 
 [services.production]
 build = [ "pnpm", "--filter", "@workspace/video-translator", "run", "build" ]
