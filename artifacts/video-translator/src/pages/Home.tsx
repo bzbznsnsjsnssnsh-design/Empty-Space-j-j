@@ -204,6 +204,8 @@ export default function Home() {
   const seekTimerRef      = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDriftingRef     = useRef(false);
   const isSeekingRef      = useRef(false);
+  // Set to true only when jumpToSentence triggers a seek — tells sync loop to snap to sentence start
+  const isSentenceNavRef  = useRef(false);
 
   // ── state ─────────────────────────────────────────────────────────────────
   const [jobs,               setJobs]               = useState<Map<number, SegJob>>(new Map());
@@ -423,9 +425,9 @@ export default function Home() {
     const targetSentence = sentences[targetIdx];
     // Seek the YouTube player to the absolute video time of the sentence start
     const absoluteVideoTime = seg + targetSentence.videoStart;
+    // Flag so the sync loop knows to snap audio to sentence start (not interpolate)
+    isSentenceNavRef.current = true;
     yt.seekTo(absoluteVideoTime, true);
-    // The sync loop will detect the jump and call loadAudioForSeg with seekSnap=true
-    // triggering audio to start from targetSentence.audioStart automatically
   }, []);
 
   // ── YouTube event handlers ─────────────────────────────────────────────────
@@ -480,15 +482,17 @@ export default function Home() {
         if (job?.status === 'completed' && job.audioUrl) {
           const audio = audioRef.current;
           if (audio) {
+            // snapToSentence only when triggered by sentence-nav buttons, not regular seek
+            const snap = isSentenceNavRef.current;
+            isSentenceNavRef.current = false;
+
             if (playingSegRef.current === newSeg) {
-              // Already on this segment — seek within it, snapping to sentence start
-              const relTime  = Math.max(0, videoTime - newSeg);
-              const snapOffset = getAudioOffsetForVideoTime(job.sentences, relTime, true);
-              audio.currentTime = Math.min(snapOffset, (audio.duration || 999) - 0.1);
+              const relTime    = Math.max(0, videoTime - newSeg);
+              const offset     = getAudioOffsetForVideoTime(job.sentences, relTime, snap);
+              audio.currentTime = Math.min(offset, (audio.duration || 999) - 0.1);
               audio.play().catch(() => {});
             } else {
-              // Different segment — load with sentence snap
-              loadAudioForSeg(newSeg, job, videoTime, true);
+              loadAudioForSeg(newSeg, job, videoTime, snap);
             }
           }
         } else {
