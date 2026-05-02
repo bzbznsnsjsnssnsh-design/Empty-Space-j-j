@@ -199,11 +199,6 @@ export default function Home() {
   const lastVideoTimeRef  = useRef<number>(-1);
   const playingSegRef     = useRef<number>(-1);
   const syncLoopRef       = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Debounce refs for sync badge — prevents repeated flicker
-  const driftTimerRef     = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const seekTimerRef      = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isDriftingRef     = useRef(false);
-  const isSeekingRef      = useRef(false);
   // Set to true only when jumpToSentence triggers a seek — tells sync loop to snap to sentence start
   const isSentenceNavRef  = useRef(false);
 
@@ -221,7 +216,6 @@ export default function Home() {
   const [isWaitingForProcess,setIsWaitingForProcess] = useState(false);
   const [manualSpeed,        setManualSpeed]         = useState<number>(1.0);
   const [autoSpeed,          setAutoSpeed]           = useState<boolean>(true);
-  const [syncStatus,         setSyncStatus]          = useState<'synced' | 'drifted' | 'seeking'>('synced');
   const [currentSentence,    setCurrentSentence]     = useState<string | null>(null);
   const [currentSentenceIdx, setCurrentSentenceIdx]  = useState<number>(-1);
   const [videoTitle,         setVideoTitle]          = useState<string | null>(null);
@@ -366,34 +360,20 @@ export default function Home() {
     audio.load();
   }, [getEffectiveRate]);
 
-  // ── Correct audio drift (debounced badge) ─────────────────────────────────
+  // ── Correct audio drift ────────────────────────────────────────────────────
   const correctDrift = useCallback((videoTime: number) => {
     const audio = audioRef.current;
     const seg   = playingSegRef.current;
     if (!audio || seg < 0 || !audio.src) return;
 
     const job = jobsRef.current.get(seg);
-
-    // Use sentence-aware interpolation for expected audio position
-    const relTime          = Math.max(0, videoTime - seg);
+    const relTime           = Math.max(0, videoTime - seg);
     const expectedAudioTime = getAudioOffsetForVideoTime(job?.sentences, relTime, false);
 
     if (expectedAudioTime < 0 || expectedAudioTime > (audio.duration || 999)) return;
 
-    const drift = Math.abs(audio.currentTime - expectedAudioTime);
-    if (drift > SYNC_THRESHOLD) {
+    if (Math.abs(audio.currentTime - expectedAudioTime) > SYNC_THRESHOLD) {
       audio.currentTime = expectedAudioTime;
-      // Only show badge once (debounce)
-      if (!isDriftingRef.current) {
-        isDriftingRef.current = true;
-        setSyncStatus('drifted');
-        if (driftTimerRef.current) clearTimeout(driftTimerRef.current);
-        driftTimerRef.current = setTimeout(() => {
-          isDriftingRef.current = false;
-          setSyncStatus('synced');
-          driftTimerRef.current = null;
-        }, 1200);
-      }
     }
   }, []);
 
@@ -461,17 +441,7 @@ export default function Home() {
       const prev      = lastVideoTimeRef.current;
 
       if (prev >= 0 && Math.abs(videoTime - prev) > SEEK_JUMP_THRESH) {
-        // Seek detected — debounced badge
-        if (!isSeekingRef.current) {
-          isSeekingRef.current = true;
-          setSyncStatus('seeking');
-          if (seekTimerRef.current) clearTimeout(seekTimerRef.current);
-          seekTimerRef.current = setTimeout(() => {
-            isSeekingRef.current = false;
-            setSyncStatus('synced');
-            seekTimerRef.current = null;
-          }, 800);
-        }
+        // Seek detected
 
         const step   = stepRef.current;
         const newSeg = getSegStart(videoTime, step);
@@ -508,10 +478,6 @@ export default function Home() {
 
   const stopSyncLoop = useCallback(() => {
     if (syncLoopRef.current) { clearInterval(syncLoopRef.current); syncLoopRef.current = null; }
-    if (driftTimerRef.current) { clearTimeout(driftTimerRef.current); driftTimerRef.current = null; }
-    if (seekTimerRef.current)  { clearTimeout(seekTimerRef.current);  seekTimerRef.current = null; }
-    isDriftingRef.current = false;
-    isSeekingRef.current  = false;
   }, []);
 
   // ── Main translation loop ──────────────────────────────────────────────────
@@ -530,7 +496,6 @@ export default function Home() {
     setIsRunning(true);
     setHasStarted(true);
     setIsWaitingForProcess(false);
-    setSyncStatus('synced');
     setCurrentSentence(null);
 
     const dur  = ytRef.current.getDuration() || duration;
@@ -615,7 +580,6 @@ export default function Home() {
     stopSyncLoop();
     setIsRunning(false);
     setIsWaitingForProcess(false);
-    setSyncStatus('synced');
     setCurrentSentence(null);
     if (ytRef.current) ytRef.current.pauseVideo();
     if (audioRef.current) audioRef.current.pause();
@@ -858,32 +822,6 @@ export default function Home() {
                 )}
               </AnimatePresence>
 
-              {/* Sync badge — debounced, no flicker */}
-              <AnimatePresence>
-                {isRunning && syncStatus !== 'synced' && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 4 }}
-                    className="absolute bottom-3 left-3 z-20"
-                  >
-                    <span className={`text-xs px-2 py-1 rounded-full font-medium ${
-                      syncStatus === 'seeking'
-                        ? 'bg-amber-500/90 text-white'
-                        : 'bg-blue-500/80 text-white'
-                    }`}>
-                      {syncStatus === 'seeking' ? '⏩ جارٍ التزامن...' : '🔄 ضبط الصوت'}
-                    </span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
-              {/* Synced badge */}
-              {isRunning && syncStatus === 'synced' && activeJob?.status === 'completed' && (
-                <div className="absolute bottom-3 left-3 z-20">
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                    🔊 متزامن
-                  </span>
-                </div>
-              )}
             </div>
           </Card>
         )}
