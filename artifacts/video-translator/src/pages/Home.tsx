@@ -3,6 +3,7 @@ import YouTube from 'react-youtube';
 import {
   Play, Square, Youtube, Volume2, Loader2, CheckCircle2,
   Cookie, ChevronDown, ChevronUp, Trash2, Globe, Gauge, Zap, Layers, BookOpen,
+  SkipBack, SkipForward,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -220,6 +221,7 @@ export default function Home() {
   const [autoSpeed,          setAutoSpeed]           = useState<boolean>(true);
   const [syncStatus,         setSyncStatus]          = useState<'synced' | 'drifted' | 'seeking'>('synced');
   const [currentSentence,    setCurrentSentence]     = useState<string | null>(null);
+  const [currentSentenceIdx, setCurrentSentenceIdx]  = useState<number>(-1);
   const [videoTitle,         setVideoTitle]          = useState<string | null>(null);
   const [showCookies,        setShowCookies]         = useState(false);
   const [cookieText,         setCookieText]          = useState('');
@@ -269,9 +271,10 @@ export default function Home() {
       if (seg < 0) return;
       const job = jobsRef.current.get(seg);
       if (!job?.sentences) return;
-      const t = audio.currentTime;
-      const s = job.sentences.find(s => t >= s.audioStart && t < s.audioEnd);
-      setCurrentSentence(s?.arabicText ?? null);
+      const t   = audio.currentTime;
+      const idx = job.sentences.findIndex(s => t >= s.audioStart && t < s.audioEnd);
+      setCurrentSentenceIdx(idx);
+      setCurrentSentence(idx >= 0 ? job.sentences[idx].arabicText : null);
     };
     audio.addEventListener('timeupdate', onTimeUpdate);
     return () => audio.removeEventListener('timeupdate', onTimeUpdate);
@@ -390,6 +393,39 @@ export default function Home() {
         }, 1200);
       }
     }
+  }, []);
+
+  // ── Jump to next / previous sentence ─────────────────────────────────────
+  const jumpToSentence = useCallback((delta: 1 | -1) => {
+    const yt  = ytRef.current;
+    const seg = playingSegRef.current;
+    if (!yt || seg < 0) return;
+
+    const job = jobsRef.current.get(seg);
+    if (!job?.sentences || job.sentences.length === 0) return;
+
+    const sentences = job.sentences;
+
+    // Find current index from audio position
+    const audio = audioRef.current;
+    const audioNow = audio?.currentTime ?? 0;
+    let curIdx = sentences.findIndex(s => audioNow >= s.audioStart && audioNow < s.audioEnd);
+    // If we're in a gap (between sentences), pick the last sentence that started
+    if (curIdx < 0) {
+      for (let i = sentences.length - 1; i >= 0; i--) {
+        if (audioNow >= sentences[i].audioStart) { curIdx = i; break; }
+      }
+    }
+
+    const targetIdx = curIdx + delta;
+    if (targetIdx < 0 || targetIdx >= sentences.length) return;
+
+    const targetSentence = sentences[targetIdx];
+    // Seek the YouTube player to the absolute video time of the sentence start
+    const absoluteVideoTime = seg + targetSentence.videoStart;
+    yt.seekTo(absoluteVideoTime, true);
+    // The sync loop will detect the jump and call loadAudioForSeg with seekSnap=true
+    // triggering audio to start from targetSentence.audioStart automatically
   }, []);
 
   // ── YouTube event handlers ─────────────────────────────────────────────────
@@ -892,6 +928,29 @@ export default function Home() {
                     </AnimatePresence>
                   </div>
                 </div>
+
+                {/* Sentence navigation buttons */}
+                {currentSentenceIdx >= 0 && (
+                  <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-700/50">
+                    <button
+                      onClick={() => jumpToSentence(-1)}
+                      className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
+                    >
+                      <SkipBack className="w-3.5 h-3.5" />
+                      الجملة السابقة
+                    </button>
+                    <span className="text-xs text-slate-600">
+                      {currentSentenceIdx + 1} / {jobs.get(playingSegRef.current)?.sentences?.length ?? '?'}
+                    </span>
+                    <button
+                      onClick={() => jumpToSentence(1)}
+                      className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
+                    >
+                      الجملة التالية
+                      <SkipForward className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </Card>
             </motion.div>
           )}
