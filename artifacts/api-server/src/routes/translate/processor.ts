@@ -295,6 +295,7 @@ const whisperScriptPath = join(
 );
 
 let localWhisperReady = false;
+// .pythonlibs is created by uv/pip in the workspace root when Python packages are installed
 const python3Bin = join(workspaceRoot, ".pythonlibs", "bin", "python3");
 
 interface WhisperSentence {
