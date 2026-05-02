@@ -482,8 +482,8 @@ export default function Home() {
         if (job?.status === 'completed' && job.audioUrl) {
           const audio = audioRef.current;
           if (audio) {
-            // snapToSentence only when triggered by sentence-nav buttons, not regular seek
-            const snap = isSentenceNavRef.current;
+            // Always snap to sentence start on any seek — clean reading from sentence beginning
+            const snap = true;
             isSentenceNavRef.current = false;
 
             if (playingSegRef.current === newSeg) {
@@ -823,7 +823,7 @@ export default function Home() {
                   opts={{
                     width: '100%',
                     height: '100%',
-                    playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 0 },
+                    playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 0, disablekb: 1 },
                   }}
                   className="w-full h-full"
                 />
