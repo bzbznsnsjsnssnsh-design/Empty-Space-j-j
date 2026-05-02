@@ -449,8 +449,11 @@ export default function Home() {
     intendedVideoTimeRef.current = absoluteVideoTime;
     setTimeout(() => { intendedVideoTimeRef.current = -1; }, 800);
 
-    // ── 4. Tell sync loop this is a sentence-nav seek (snap not interpolate)
+    // ── 4. Tell sync loop this is a sentence-nav seek (audio already handled)
     isSentenceNavRef.current = true;
+    // Safety reset: if the jump is < SEEK_JUMP_THRESH the sync loop won't detect
+    // a seek and isSentenceNavRef would stay true forever — reset it after grace period.
+    setTimeout(() => { isSentenceNavRef.current = false; }, 900);
 
     // ── 5. Seek the YouTube video ──────────────────────────────────────────
     yt.seekTo(absoluteVideoTime, true);
@@ -498,21 +501,26 @@ export default function Home() {
         if (job?.status === 'completed' && job.audioUrl) {
           const audio = audioRef.current;
           if (audio) {
-            const snap = isSentenceNavRef.current;
+            const wasSentenceNav = isSentenceNavRef.current;
             isSentenceNavRef.current = false;
 
             // Mark this seg as handled by sync loop so runLoop won't double-load it
             seekHandledSegRef.current = newSeg;
 
-            if (playingSegRef.current === newSeg) {
-              // Same segment — cancel any pending canplay load then seek directly
+            if (wasSentenceNav) {
+              // jumpToSentence already positioned audio correctly — don't override it.
+              // Just ensure it's playing if it got paused.
+              if (audio.paused && !audio.ended) audio.play().catch(() => {});
+            } else if (playingSegRef.current === newSeg) {
+              // Regular seek — same segment: cancel pending load and snap audio to video position
               cancelPendingLoad();
               const relTime = Math.max(0, videoTime - newSeg);
-              const offset  = getAudioOffsetForVideoTime(job.sentences, relTime, snap);
+              const offset  = getAudioOffsetForVideoTime(job.sentences, relTime, false);
               audio.currentTime = Math.min(offset, (audio.duration || 999) - 0.1);
               audio.play().catch(() => {});
             } else {
-              loadAudioForSeg(newSeg, job, videoTime, snap);
+              // Regular seek — different segment: load new audio
+              loadAudioForSeg(newSeg, job, videoTime, false);
             }
           }
         } else {
