@@ -109,6 +109,8 @@ export function useYouTubePlayer(options: UseYouTubePlayerOptions) {
           rel: 0,
           modestbranding: 1,
           iv_load_policy: 3,
+          playsinline: 1,
+          fs: 0,
         },
         events: {
           onReady: (event: any) => {
