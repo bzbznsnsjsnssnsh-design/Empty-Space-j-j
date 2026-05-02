@@ -205,6 +205,10 @@ export default function Home() {
   const pendingCanplayRef   = useRef<(() => void) | null>(null);
   // Tracks which segment the sync loop last handled a seek for — prevents runLoop double-load
   const seekHandledSegRef   = useRef<number>(-1);
+  // Timestamp until which correctDrift should be skipped (after sentence nav clicks)
+  const jumpGraceRef        = useRef<number>(0);
+  // Intended video time after sentence nav — used for rapid-click support
+  const intendedVideoTimeRef = useRef<number>(-1);
 
   // ── state ─────────────────────────────────────────────────────────────────
   const [jobs,               setJobs]               = useState<Map<number, SegJob>>(new Map());
@@ -379,6 +383,9 @@ export default function Home() {
 
   // ── Correct audio drift ────────────────────────────────────────────────────
   const correctDrift = useCallback((videoTime: number) => {
+    // Skip correction briefly after a sentence-nav jump to avoid fighting the new position
+    if (Date.now() < jumpGraceRef.current) return;
+
     const audio = audioRef.current;
     const seg   = playingSegRef.current;
     if (!audio || seg < 0 || !audio.src) return;
@@ -404,28 +411,50 @@ export default function Home() {
     if (!job?.sentences || job.sentences.length === 0) return;
 
     const sentences = job.sentences;
+    const audio     = audioRef.current;
 
-    // Find current index from audio position
-    const audio = audioRef.current;
-    const audioNow = audio?.currentTime ?? 0;
-    let curIdx = sentences.findIndex(s => audioNow >= s.audioStart && audioNow < s.audioEnd);
-    // If we're in a gap (between sentences), pick the last sentence that started
+    // Use intended video time for rapid-click support (so multiple fast clicks stack correctly)
+    const rawVideoTime = yt.getCurrentTime?.() ?? 0;
+    const baseTime     = intendedVideoTimeRef.current > 0 ? intendedVideoTimeRef.current : rawVideoTime;
+    const relVideoTime = Math.max(0, baseTime - seg);
+
+    // Find current sentence by VIDEO position (not audio — more reliable for rapid clicks)
+    let curIdx = sentences.findIndex(s => relVideoTime >= s.videoStart && relVideoTime < s.videoEnd);
     if (curIdx < 0) {
       for (let i = sentences.length - 1; i >= 0; i--) {
-        if (audioNow >= sentences[i].audioStart) { curIdx = i; break; }
+        if (relVideoTime >= sentences[i].videoStart) { curIdx = i; break; }
       }
     }
+    // Edge: if we're before all sentences, treat as idx -1 so +1 → idx 0
+    if (curIdx < 0 && delta === 1) curIdx = -1;
+    if (curIdx < 0) return;
 
     const targetIdx = curIdx + delta;
     if (targetIdx < 0 || targetIdx >= sentences.length) return;
 
-    const targetSentence = sentences[targetIdx];
-    // Seek the YouTube player to the absolute video time of the sentence start
+    const targetSentence   = sentences[targetIdx];
     const absoluteVideoTime = seg + targetSentence.videoStart;
-    // Flag so the sync loop knows to snap audio to sentence start (not interpolate)
+
+    // ── 1. Move audio directly (don't wait for sync loop) ─────────────────
+    if (audio) {
+      cancelPendingLoad();
+      audio.currentTime = Math.min(targetSentence.audioStart, (audio.duration || 999) - 0.05);
+      audio.play().catch(() => {});
+    }
+
+    // ── 2. Suppress drift correction for 700ms so it doesn't fight us ─────
+    jumpGraceRef.current = Date.now() + 700;
+
+    // ── 3. Remember intended target for rapid-click stacking ───────────────
+    intendedVideoTimeRef.current = absoluteVideoTime;
+    setTimeout(() => { intendedVideoTimeRef.current = -1; }, 800);
+
+    // ── 4. Tell sync loop this is a sentence-nav seek (snap not interpolate)
     isSentenceNavRef.current = true;
+
+    // ── 5. Seek the YouTube video ──────────────────────────────────────────
     yt.seekTo(absoluteVideoTime, true);
-  }, []);
+  }, [cancelPendingLoad]);
 
   // ── YouTube event handlers ─────────────────────────────────────────────────
   const handleYtReady = (e: any) => {
