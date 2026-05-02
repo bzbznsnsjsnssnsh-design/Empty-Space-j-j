@@ -12,10 +12,10 @@ version = "1.0.0"
 [[services]]
 name = "web"
 paths = [ "/" ]
-localPort = 8000
+localPort = 5000
 
 [services.development]
-run = "pnpm --filter @workspace/video-translator run dev"
+run = "PORT=5000 BASE_PATH=/ pnpm --filter @workspace/video-translator run dev"
 
 [services.production]
 build = [ "pnpm", "--filter", "@workspace/video-translator", "run", "build" ]
@@ -25,7 +25,3 @@ serve = "static"
 [[services.production.rewrites]]
 from = "/*"
 to = "/index.html"
-
-[services.env]
-PORT = "8000"
-BASE_PATH = "/"
