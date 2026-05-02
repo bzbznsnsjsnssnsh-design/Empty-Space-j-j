@@ -1,8 +1,8 @@
 import { Router, type IRouter } from "express";
 import { createReadStream, existsSync } from "fs";
-import { ProcessVideoBody, GetJobStatusParams, GetAudioParams } from "@workspace/api-zod";
+import { ProcessVideoBody, GetJobStatusParams } from "@workspace/api-zod";
 import { createJob, getJob } from "./jobs.js";
-import { processVideoSegment, getAudioPath, TTS_VOICES, getVideoInfo } from "./processor.js";
+import { processVideoSegment, getSentenceAudioPath, TTS_VOICES, getVideoInfo } from "./processor.js";
 import { saveCookies, deleteCookies, hasCookies } from "./cookies.js";
 
 const router: IRouter = Router();
@@ -55,6 +55,7 @@ router.post("/translate/process", async (req, res) => {
   const { videoUrl, startTime, voice, translationEngine } = parsed.data;
   const job = createJob(startTime);
 
+  // Uses parallel per-sentence processing — each sentence gets its own audio file
   processVideoSegment({
     jobId: job.jobId,
     videoUrl,
@@ -81,36 +82,39 @@ router.get("/translate/status/:jobId", (req, res) => {
   }
 
   res.json({
-    jobId: job.jobId,
-    status: job.status,
-    progress: job.progress,
-    audioUrl: job.status === "completed" ? `/api/translate/audio/${job.jobId}` : null,
-    transcript: job.transcript,
-    translation: job.translation,
-    error: job.error,
-    startTime: job.startTime,
-    suggestedRate: job.suggestedRate ?? null,
+    jobId:            job.jobId,
+    status:           job.status,
+    progress:         job.progress,
+    audioUrl:         null, // per-sentence mode — no single concatenated file
+    transcript:       job.transcript,
+    translation:      job.translation,
+    error:            job.error,
+    startTime:        job.startTime,
+    suggestedRate:    job.suggestedRate ?? null,
     audioDurationSec: job.audioDurationSec ?? null,
-    sentences: job.sentences ?? null,
+    sentences:        job.sentences ?? null,
   });
 });
 
-router.get("/translate/audio/:jobId", (req, res) => {
-  const parsed = GetAudioParams.safeParse(req.params);
-  if (!parsed.success) {
-    res.status(400).json({ error: "validation_error", message: parsed.error.message });
+// ── Serve individual sentence audio file ──────────────────────────────────────
+router.get("/translate/sentence-audio/:jobId/:idx", (req, res) => {
+  const { jobId, idx } = req.params;
+  const sentenceIdx = parseInt(idx, 10);
+  if (!jobId || isNaN(sentenceIdx) || sentenceIdx < 0) {
+    res.status(400).json({ error: "invalid_params" });
     return;
   }
 
-  const audioPath = getAudioPath(parsed.data.jobId);
+  const audioPath = getSentenceAudioPath(jobId, sentenceIdx);
   if (!audioPath || !existsSync(audioPath)) {
-    res.status(404).json({ error: "not_found", message: "الصوت غير متوفر" });
+    res.status(404).json({ error: "not_found", message: "الصوت غير متوفر بعد" });
     return;
   }
 
   res.setHeader("Content-Type", "audio/mpeg");
-  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Cache-Control", "public, max-age=3600");
   createReadStream(audioPath).pipe(res);
 });
+
 
 export default router;

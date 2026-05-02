@@ -2,8 +2,8 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import YouTube from 'react-youtube';
 import {
   Play, Square, Youtube, Volume2, Loader2, CheckCircle2,
-  Cookie, ChevronDown, ChevronUp, Trash2, Globe, Gauge, Zap, Layers, BookOpen,
-  SkipBack, SkipForward,
+  Cookie, ChevronDown, ChevronUp, Trash2, Globe, BookOpen,
+  SkipBack, SkipForward, Clock, Mic,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -16,42 +16,33 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
-import { Slider } from '@/components/ui/slider';
-import { Switch } from '@/components/ui/switch';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
-const SEGMENT_DURATION = 60;
-const POLL_MS          = 600;
-const MAX_RETRIES      = 2;
-const SYNC_THRESHOLD   = 0.45;
-const SEEK_JUMP_THRESH = 1.5;
-const PREFETCH_BEFORE  = 20;
-
-const BUFFER_SYSTEMS = [
-  { id: 'ABC', label: 'A / B / C', step: 59, overlap: 1,  desc: 'Buffer A: 0-60s | Buffer B: 59-119s | Buffer C: 118-178s' },
-  { id: '2',   label: 'نظام 2',    step: 57, overlap: 3,  desc: '0-60 / 57-117 / 114-174' },
-  { id: '3',   label: 'نظام 3',    step: 55, overlap: 5,  desc: '0-60 / 55-115 / 110-170' },
-  { id: '4',   label: 'نظام 4',    step: 56, overlap: 4,  desc: '0-60 / 56-116 / 112-172' },
-] as const;
+const SEGMENT_STEP  = 59;   // seconds per segment (fixed — no more ABC system)
+const POLL_MS       = 600;
+const MAX_RETRIES   = 2;
+const NAV_GRACE_MS  = 1500; // after sentence nav, block auto-switching for this long
 
 type TranslationEngine = 'openai' | 'google' | 'pollinations';
-type BufferSystemId    = typeof BUFFER_SYSTEMS[number]['id'];
+type SentenceStatus    = 'pending' | 'translating' | 'tts' | 'completed' | 'failed';
 
 interface StoredSentence {
-  videoStart: number;
-  videoEnd:   number;
-  arabicText: string;
-  audioStart: number;
-  audioEnd:   number;
+  videoStart:      number;
+  videoEnd:        number;
+  arabicText:      string;
+  audioStart:      number;
+  audioEnd:        number;
+  audioUrl?:       string;       // individual sentence audio file URL
+  audioDuration?:  number;       // duration of individual audio file
+  sentenceStatus?: SentenceStatus;
 }
 
 interface SegJob {
   jobId:            string;
   status:           'processing' | 'completed' | 'failed';
-  audioUrl:         string | null;
   progress:         string;
   suggestedRate:    number | null;
   audioDurationSec: number | null;
@@ -65,62 +56,20 @@ function fmt(s: number) {
 }
 
 function segLabel(start: number) {
-  return `${fmt(start)} – ${fmt(start + SEGMENT_DURATION)}`;
+  return `${fmt(start)} – ${fmt(start + SEGMENT_STEP)}`;
 }
 
 function getSegStart(videoTime: number, step: number): number {
   return Math.floor(videoTime / step) * step;
 }
 
-/**
- * Map video time (relative to segment start) → correct audio position.
- *
- * seekSnap = true  → snap to the beginning of the containing sentence
- *                    (used on seek/jump so playback always starts cleanly)
- * seekSnap = false → interpolate within the sentence
- *                    (used for drift correction during normal playback)
- */
-function getAudioOffsetForVideoTime(
-  sentences: StoredSentence[] | null | undefined,
-  videoTimeRelToSeg: number,
-  seekSnap: boolean,
-): number {
-  if (!sentences || sentences.length === 0) return Math.max(0, videoTimeRelToSeg);
-
-  // Find the sentence that contains this video time
-  const idx = sentences.findIndex(
-    s => videoTimeRelToSeg >= s.videoStart && videoTimeRelToSeg < s.videoEnd
-  );
-
-  if (idx >= 0) {
-    const s = sentences[idx];
-    if (seekSnap) {
-      // Jump to sentence start for clean reading
-      return s.audioStart;
-    }
-    // Interpolate within the sentence
-    const videoDur = s.videoEnd - s.videoStart;
-    const audioDur = s.audioEnd - s.audioStart;
-    if (videoDur > 0 && audioDur > 0) {
-      const progress = (videoTimeRelToSeg - s.videoStart) / videoDur;
-      return s.audioStart + progress * audioDur;
-    }
-    return s.audioStart;
-  }
-
-  // Before all sentences → start of first sentence
-  if (videoTimeRelToSeg < sentences[0].videoStart) return sentences[0].audioStart;
-
-  // In a gap or after last sentence → end of the last sentence before this time
-  for (let i = sentences.length - 1; i >= 0; i--) {
-    if (sentences[i].videoStart <= videoTimeRelToSeg) {
-      // If seeking: snap to start of the next sentence (if it exists) for clean read
-      if (seekSnap && i + 1 < sentences.length) return sentences[i + 1].audioStart;
-      return sentences[i].audioEnd;
-    }
-  }
-
-  return sentences[0].audioStart;
+// Sentence status → short label
+function statusLabel(st?: SentenceStatus): string {
+  if (st === 'translating') return '🌍';
+  if (st === 'tts')         return '🔊';
+  if (st === 'completed')   return '✅';
+  if (st === 'failed')      return '❌';
+  return '⏳';
 }
 
 // ─── API calls ────────────────────────────────────────────────────────────────
@@ -185,54 +134,40 @@ export default function Home() {
   const { url, setUrl, videoId, isValid } = useYoutubeUrl();
 
   // ── refs ──────────────────────────────────────────────────────────────────
-  const ytRef             = useRef<any>(null);
-  const audioRef          = useRef<HTMLAudioElement>(null);
-  const jobsRef           = useRef<Map<number, SegJob>>(new Map());
-  const activeSegRef      = useRef<number>(-1);
-  const stopRequestedRef  = useRef(false);
-  const waitingRef        = useRef(false);
-  const kickCountRef      = useRef<Map<number, number>>(new Map());
-  const lastRetryRef      = useRef<Map<number, number>>(new Map());
-  const manualSpeedRef    = useRef<number>(1.0);
-  const autoSpeedRef      = useRef<boolean>(true);
-  const stepRef           = useRef<number>(59);
-  const lastVideoTimeRef  = useRef<number>(-1);
-  const playingSegRef     = useRef<number>(-1);
-  const syncLoopRef       = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Set to true only when jumpToSentence triggers a seek — tells sync loop to snap to sentence start
-  const isSentenceNavRef    = useRef(false);
-  // Tracks the pending canplay listener so we can cancel it before adding a new one
+  const ytRef               = useRef<any>(null);
+  const audioRef            = useRef<HTMLAudioElement>(null);
+  const jobsRef             = useRef<Map<number, SegJob>>(new Map());
+  const activeSegRef        = useRef<number>(-1);
+  const stopRequestedRef    = useRef(false);
+  const waitingRef          = useRef(false);
+  const kickCountRef        = useRef<Map<number, number>>(new Map());
+  const lastRetryRef        = useRef<Map<number, number>>(new Map());
+  const stepRef             = useRef<number>(SEGMENT_STEP);
+  const lastVideoTimeRef    = useRef<number>(-1);
+  const playingSegRef       = useRef<number>(-1);
+  const currentSentIdxRef   = useRef<number>(-1);   // which sentence is currently playing
+  const navGraceRef         = useRef<number>(0);     // timestamp until nav grace is active
   const pendingCanplayRef   = useRef<(() => void) | null>(null);
-  // Tracks which segment the sync loop last handled a seek for — prevents runLoop double-load
-  const seekHandledSegRef   = useRef<number>(-1);
-  // Timestamp until which correctDrift should be skipped (after sentence nav clicks)
-  const jumpGraceRef        = useRef<number>(0);
-  // Intended video time after sentence nav — used for rapid-click support
-  const intendedVideoTimeRef = useRef<number>(-1);
-  // Absolute video time of the target sentence start — correctDrift waits until video reaches here
-  const targetSentenceVideoTimeRef = useRef<number>(-1);
+  const syncLoopRef         = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // ── state ─────────────────────────────────────────────────────────────────
-  const [jobs,               setJobs]               = useState<Map<number, SegJob>>(new Map());
-  const [activeSeg,          setActiveSeg]           = useState<number>(-1);
-  const [processingProgress, setProcessingProgress]  = useState('');
-  const [isRunning,          setIsRunning]           = useState(false);
-  const [ytReady,            setYtReady]             = useState(false);
-  const [duration,           setDuration]            = useState(0);
-  const [selectedVoice,      setSelectedVoice]       = useState('');
-  const [selectedEngine,     setSelectedEngine]      = useState<TranslationEngine>('google');
-  const [bufferSystemId,     setBufferSystemId]      = useState<BufferSystemId>('ABC');
-  const [hasStarted,         setHasStarted]          = useState(false);
-  const [isWaitingForProcess,setIsWaitingForProcess] = useState(false);
-  const [manualSpeed,        setManualSpeed]         = useState<number>(1.0);
-  const [autoSpeed,          setAutoSpeed]           = useState<boolean>(true);
-  const [currentSentence,    setCurrentSentence]     = useState<string | null>(null);
-  const [currentSentenceIdx, setCurrentSentenceIdx]  = useState<number>(-1);
-  const [videoTitle,         setVideoTitle]          = useState<string | null>(null);
-  const [showCookies,        setShowCookies]         = useState(false);
-  const [cookieText,         setCookieText]          = useState('');
-  const [hasCookies,         setHasCookies]          = useState(false);
-  const [cookiesSaving,      setCookiesSaving]       = useState(false);
+  const [jobs,                setJobs]               = useState<Map<number, SegJob>>(new Map());
+  const [activeSeg,           setActiveSeg]          = useState<number>(-1);
+  const [processingProgress,  setProcessingProgress] = useState('');
+  const [isRunning,           setIsRunning]          = useState(false);
+  const [ytReady,             setYtReady]            = useState(false);
+  const [duration,            setDuration]           = useState(0);
+  const [selectedVoice,       setSelectedVoice]      = useState('');
+  const [selectedEngine,      setSelectedEngine]     = useState<TranslationEngine>('google');
+  const [hasStarted,          setHasStarted]         = useState(false);
+  const [isWaitingForProcess, setIsWaitingForProcess]= useState(false);
+  const [currentSentence,     setCurrentSentence]    = useState<string | null>(null);
+  const [currentSentenceIdx,  setCurrentSentenceIdx] = useState<number>(-1);
+  const [videoTitle,          setVideoTitle]         = useState<string | null>(null);
+  const [showCookies,         setShowCookies]        = useState(false);
+  const [cookieText,          setCookieText]         = useState('');
+  const [hasCookies,          setHasCookies]         = useState(false);
+  const [cookiesSaving,       setCookiesSaving]      = useState(false);
 
   const { data: modelsData } = useGetTtsModels();
 
@@ -242,21 +177,6 @@ export default function Home() {
     if (modelsData?.voices?.length && !selectedVoice)
       setSelectedVoice(modelsData.voices[0].id);
   }, [modelsData, selectedVoice]);
-
-  useEffect(() => {
-    manualSpeedRef.current = manualSpeed;
-    if (!autoSpeedRef.current && audioRef.current)
-      audioRef.current.playbackRate = manualSpeed;
-  }, [manualSpeed]);
-
-  useEffect(() => {
-    autoSpeedRef.current = autoSpeed;
-  }, [autoSpeed]);
-
-  useEffect(() => {
-    const sys = BUFFER_SYSTEMS.find(s => s.id === bufferSystemId)!;
-    stepRef.current = sys.step;
-  }, [bufferSystemId]);
 
   // ── Fetch video title when URL changes ────────────────────────────────────
   useEffect(() => {
@@ -268,82 +188,9 @@ export default function Home() {
     return () => { cancelled = true; };
   }, [url, isValid, videoId]);
 
-  // ── Audio timeupdate → update current sentence display ───────────────────
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    const onTimeUpdate = () => {
-      const seg = playingSegRef.current;
-      if (seg < 0) return;
-      const job = jobsRef.current.get(seg);
-      if (!job?.sentences) return;
-      const t   = audio.currentTime;
-      const idx = job.sentences.findIndex(s => t >= s.audioStart && t < s.audioEnd);
-      setCurrentSentenceIdx(idx);
-      setCurrentSentence(idx >= 0 ? job.sentences[idx].arabicText : null);
-    };
-    audio.addEventListener('timeupdate', onTimeUpdate);
-    return () => audio.removeEventListener('timeupdate', onTimeUpdate);
-  }, []);
-
   const activeJob = activeSeg >= 0 ? jobs.get(activeSeg) : undefined;
-  const activeBufferSys = BUFFER_SYSTEMS.find(s => s.id === bufferSystemId)!;
-
-  // ── Playback rate ─────────────────────────────────────────────────────────
-  const getEffectiveRate = useCallback((_job?: SegJob): number => {
-    if (autoSpeedRef.current) return 1.0; // audio is pre-adjusted
-    return manualSpeedRef.current;
-  }, []);
 
   const syncJobs = useCallback(() => setJobs(new Map(jobsRef.current)), []);
-
-  // ── Poll a single job ─────────────────────────────────────────────────────
-  const pollJob = useCallback(async (seg: number, jobId: string) => {
-    while (true) {
-      await new Promise(r => setTimeout(r, POLL_MS));
-      try {
-        const s = await fetchStatus(jobId);
-        jobsRef.current.set(seg, {
-          jobId,
-          status:           s.status,
-          audioUrl:         s.audioUrl,
-          progress:         s.progress,
-          suggestedRate:    s.suggestedRate ?? null,
-          audioDurationSec: s.audioDurationSec ?? null,
-          sentences:        s.sentences ?? null,
-        });
-        syncJobs();
-        if (seg === activeSegRef.current) setProcessingProgress(s.progress || '');
-        if (s.status === 'completed' || s.status === 'failed') break;
-      } catch { break; }
-    }
-  }, [syncJobs]);
-
-  // ── Kick off a segment job ────────────────────────────────────────────────
-  const startSegJob = useCallback(async (seg: number, force = false) => {
-    const count = kickCountRef.current.get(seg) ?? 0;
-    if (!force && count > 0) return;
-    if (count >= MAX_RETRIES + 1) return;
-    kickCountRef.current.set(seg, count + 1);
-    lastRetryRef.current.set(seg, Date.now());
-    jobsRef.current.set(seg, {
-      jobId: '', status: 'processing', audioUrl: null,
-      progress: '⏳ جاري التحضير...', suggestedRate: null, audioDurationSec: null, sentences: null,
-    });
-    syncJobs();
-    try {
-      const jobId = await postProcess(url, seg, selectedVoice, selectedEngine);
-      const entry = jobsRef.current.get(seg);
-      if (entry) { entry.jobId = jobId; jobsRef.current.set(seg, entry); }
-      pollJob(seg, jobId);
-    } catch {
-      jobsRef.current.set(seg, {
-        jobId: '', status: 'failed', audioUrl: null,
-        progress: '❌ فشل الاتصال بالخادم', suggestedRate: null, audioDurationSec: null, sentences: null,
-      });
-      syncJobs();
-    }
-  }, [url, selectedVoice, selectedEngine, pollJob, syncJobs]);
 
   // ── Cancel any pending canplay listener ──────────────────────────────────
   const cancelPendingLoad = useCallback(() => {
@@ -354,67 +201,49 @@ export default function Home() {
     }
   }, []);
 
-  // ── Load & play audio for a segment ──────────────────────────────────────
-  const loadAudioForSeg = useCallback((
-    seg: number, job: SegJob, videoTime: number, seekSnap = false
+  // ── Load a sentence's individual audio file and play from startTime ───────
+  // This replaces the old loadAudioForSeg + complex drift correction.
+  // With per-sentence audio files, each file starts at t=0 for the sentence.
+  const loadSentenceAudio = useCallback((
+    seg: number,
+    sentIdx: number,
+    audioUrl: string,
+    startTime = 0,
   ) => {
-    if (!audioRef.current || !job.audioUrl) return;
     const audio = audioRef.current;
+    if (!audio) return;
 
-    // Cancel any pending canplay listener from a previous load to prevent double-play
     cancelPendingLoad();
+    playingSegRef.current    = seg;
+    currentSentIdxRef.current = sentIdx;
+    setCurrentSentenceIdx(sentIdx);
 
-    const relTime = Math.max(0, videoTime - seg);
-    playingSegRef.current = seg;
+    const job = jobsRef.current.get(seg);
+    const sent = job?.sentences?.[sentIdx];
+    setCurrentSentence(sent?.arabicText ?? null);
 
-    const rate = getEffectiveRate(job);
-    const audioOffset = getAudioOffsetForVideoTime(job.sentences, relTime, seekSnap);
+    // If same URL is already loaded, just seek and play
+    const targetHref = new URL(audioUrl, window.location.href).href;
+    if (audio.src === targetHref) {
+      audio.currentTime = startTime;
+      if (audio.paused && !audio.ended) audio.play().catch(() => {});
+      return;
+    }
 
     const onReady = () => {
       pendingCanplayRef.current = null;
-      audio.playbackRate = rate;
-      if (audioOffset > 0.05)
-        audio.currentTime = Math.min(audioOffset, (audio.duration || 999) - 0.1);
+      audio.currentTime = startTime;
       audio.play().catch(() => {});
     };
     pendingCanplayRef.current = onReady;
     audio.addEventListener('canplay', onReady, { once: true });
-    audio.src = job.audioUrl;
+    audio.src = audioUrl;
     audio.load();
-  }, [getEffectiveRate, cancelPendingLoad]);
-
-  // ── Correct audio drift ────────────────────────────────────────────────────
-  const correctDrift = useCallback((videoTime: number) => {
-    // Phase 1: hard block for the first 700ms after a sentence nav jump
-    if (Date.now() < jumpGraceRef.current) return;
-
-    // Phase 2: block until the video actually arrives at the target sentence start.
-    // YouTube always seeks to the nearest keyframe which may be BEFORE the target.
-    // If we allow correction while video is still in the previous sentence range,
-    // correctDrift will move audio BACK to the previous sentence → repetition bug.
-    if (targetSentenceVideoTimeRef.current >= 0) {
-      // Allow a small tolerance (0.3s) so we don't wait for exact position
-      if (videoTime < targetSentenceVideoTimeRef.current - 0.3) return;
-      // Video has arrived — clear the guard so normal drift correction resumes
-      targetSentenceVideoTimeRef.current = -1;
-    }
-
-    const audio = audioRef.current;
-    const seg   = playingSegRef.current;
-    if (!audio || seg < 0 || !audio.src) return;
-
-    const job = jobsRef.current.get(seg);
-    const relTime           = Math.max(0, videoTime - seg);
-    const expectedAudioTime = getAudioOffsetForVideoTime(job?.sentences, relTime, false);
-
-    if (expectedAudioTime < 0 || expectedAudioTime > (audio.duration || 999)) return;
-
-    if (Math.abs(audio.currentTime - expectedAudioTime) > SYNC_THRESHOLD) {
-      audio.currentTime = expectedAudioTime;
-    }
-  }, []);
+  }, [cancelPendingLoad]);
 
   // ── Jump to next / previous sentence ─────────────────────────────────────
+  // Much simpler than before: just swap audio file + seek video + nav grace.
+  // No correctDrift, no jumpGrace complex phases, no targetSentenceVideoTimeRef.
   const jumpToSentence = useCallback((delta: 1 | -1) => {
     const yt  = ytRef.current;
     const seg = playingSegRef.current;
@@ -423,63 +252,24 @@ export default function Home() {
     const job = jobsRef.current.get(seg);
     if (!job?.sentences || job.sentences.length === 0) return;
 
-    const sentences = job.sentences;
-    const audio     = audioRef.current;
-
-    // Use intended video time for rapid-click support (so multiple fast clicks stack correctly)
-    const rawVideoTime = yt.getCurrentTime?.() ?? 0;
-    const baseTime     = intendedVideoTimeRef.current > 0 ? intendedVideoTimeRef.current : rawVideoTime;
-    const relVideoTime = Math.max(0, baseTime - seg);
-
-    // Find current sentence by VIDEO position (not audio — more reliable for rapid clicks)
-    let curIdx = sentences.findIndex(s => relVideoTime >= s.videoStart && relVideoTime < s.videoEnd);
-    if (curIdx < 0) {
-      for (let i = sentences.length - 1; i >= 0; i--) {
-        if (relVideoTime >= sentences[i].videoStart) { curIdx = i; break; }
-      }
-    }
-    // Edge: if we're before all sentences, treat as idx -1 so +1 → idx 0
-    if (curIdx < 0 && delta === 1) curIdx = -1;
-    if (curIdx < 0) return;
-
+    const curIdx    = currentSentIdxRef.current;
     const targetIdx = curIdx + delta;
-    if (targetIdx < 0 || targetIdx >= sentences.length) return;
+    if (targetIdx < 0 || targetIdx >= job.sentences.length) return;
 
-    const targetSentence   = sentences[targetIdx];
-    const absoluteVideoTime = seg + targetSentence.videoStart;
+    const target = job.sentences[targetIdx];
+    if (!target?.audioUrl || target.sentenceStatus !== 'completed') return;
 
-    // ── 1. Move audio directly (don't wait for sync loop) ─────────────────
-    if (audio) {
-      cancelPendingLoad();
-      audio.currentTime = Math.min(targetSentence.audioStart, (audio.duration || 999) - 0.05);
-      audio.play().catch(() => {});
-    }
+    // 1. Switch audio immediately to target sentence
+    loadSentenceAudio(seg, targetIdx, target.audioUrl, 0);
 
-    // ── 2. Suppress drift correction for 700ms (phase 1 grace) ───────────
-    jumpGraceRef.current = Date.now() + 700;
+    // 2. Block auto-switching in sync loop for NAV_GRACE_MS
+    //    so the sync loop doesn't switch back while video is still
+    //    at the keyframe before the target sentence
+    navGraceRef.current = Date.now() + NAV_GRACE_MS;
 
-    // ── 3. Phase 2: block correctDrift until video actually reaches target ─
-    // YouTube snaps to keyframe which may be BEFORE absoluteVideoTime.
-    // correctDrift would then map that earlier video position back to the
-    // PREVIOUS sentence's audio position, causing repetition.
-    // We clear this guard in correctDrift once videoTime >= absoluteVideoTime - 0.3.
-    targetSentenceVideoTimeRef.current = absoluteVideoTime;
-    // Safety cleanup in case video never reaches target (e.g. user pauses)
-    setTimeout(() => { targetSentenceVideoTimeRef.current = -1; }, 4000);
-
-    // ── 4. Remember intended target for rapid-click stacking ───────────────
-    intendedVideoTimeRef.current = absoluteVideoTime;
-    setTimeout(() => { intendedVideoTimeRef.current = -1; }, 800);
-
-    // ── 5. Tell sync loop this is a sentence-nav seek (audio already handled)
-    isSentenceNavRef.current = true;
-    // Safety reset: if the jump is < SEEK_JUMP_THRESH the sync loop won't detect
-    // a seek and isSentenceNavRef would stay true forever — reset it after grace period.
-    setTimeout(() => { isSentenceNavRef.current = false; }, 900);
-
-    // ── 6. Seek the YouTube video ──────────────────────────────────────────
-    yt.seekTo(absoluteVideoTime, true);
-  }, [cancelPendingLoad]);
+    // 3. Seek video to target sentence start
+    yt.seekTo(seg + target.videoStart, true);
+  }, [loadSentenceAudio]);
 
   // ── YouTube event handlers ─────────────────────────────────────────────────
   const handleYtReady = (e: any) => {
@@ -502,74 +292,132 @@ export default function Home() {
     }
   }, []);
 
-  // ── Sync loop (250ms) ──────────────────────────────────────────────────────
+  // ── Simplified sync loop (250ms) ───────────────────────────────────────────
+  // Logic: every 250ms, check which sentence the video is in.
+  // If different from current → switch to that sentence's audio file.
+  // After navigation: navGraceRef blocks switching so we don't undo the nav.
   const startSyncLoop = useCallback(() => {
     if (syncLoopRef.current) clearInterval(syncLoopRef.current);
     syncLoopRef.current = setInterval(() => {
       const yt = ytRef.current;
       if (!yt) return;
+
       const videoTime = yt.getCurrentTime?.() ?? 0;
-      const prev      = lastVideoTimeRef.current;
+      const step      = stepRef.current;
+      const seg       = getSegStart(videoTime, step);
 
-      if (prev >= 0 && Math.abs(videoTime - prev) > SEEK_JUMP_THRESH) {
-        // Seek detected
+      activeSegRef.current = seg;
+      setActiveSeg(seg);
 
-        const step   = stepRef.current;
-        const newSeg = getSegStart(videoTime, step);
-        const job    = jobsRef.current.get(newSeg);
-        activeSegRef.current = newSeg;
-        setActiveSeg(newSeg);
+      const job = jobsRef.current.get(seg);
+      if (!job?.sentences) {
+        lastVideoTimeRef.current = videoTime;
+        return;
+      }
 
-        if (job?.status === 'completed' && job.audioUrl) {
-          const audio = audioRef.current;
-          if (audio) {
-            const wasSentenceNav = isSentenceNavRef.current;
-            isSentenceNavRef.current = false;
+      const relTime     = Math.max(0, videoTime - seg);
+      const sentenceIdx = job.sentences.findIndex(
+        s => relTime >= s.videoStart && relTime < s.videoEnd
+      );
 
-            // Mark this seg as handled by sync loop so runLoop won't double-load it
-            seekHandledSegRef.current = newSeg;
+      // Update sentence display even during grace (so user sees correct text)
+      if (sentenceIdx >= 0 && sentenceIdx !== currentSentIdxRef.current && Date.now() >= navGraceRef.current) {
+        const s = job.sentences[sentenceIdx];
 
-            if (wasSentenceNav) {
-              // jumpToSentence already positioned audio correctly — don't override it.
-              // Just ensure it's playing if it got paused.
-              if (audio.paused && !audio.ended) audio.play().catch(() => {});
-            } else if (playingSegRef.current === newSeg) {
-              // Regular seek — same segment: cancel pending load and snap audio to video position
-              cancelPendingLoad();
-              const relTime = Math.max(0, videoTime - newSeg);
-              const offset  = getAudioOffsetForVideoTime(job.sentences, relTime, false);
-              audio.currentTime = Math.min(offset, (audio.duration || 999) - 0.1);
-              audio.play().catch(() => {});
-            } else {
-              // Regular seek — different segment: load new audio
-              loadAudioForSeg(newSeg, job, videoTime, false);
-            }
-          }
+        if (s.audioUrl && s.sentenceStatus === 'completed') {
+          // Sentence ready — switch audio
+          loadSentenceAudio(seg, sentenceIdx, s.audioUrl, 0);
         } else {
-          // No audio ready — pause and let runLoop handle it when job completes
-          cancelPendingLoad();
-          if (audioRef.current) audioRef.current.pause();
+          // Sentence not ready yet — update display only, audio stays quiet
+          currentSentIdxRef.current = sentenceIdx;
+          setCurrentSentenceIdx(sentenceIdx);
+          setCurrentSentence(s.arabicText || null);
         }
-      } else {
-        correctDrift(videoTime);
+      } else if (sentenceIdx !== currentSentIdxRef.current && Date.now() >= navGraceRef.current) {
+        // Between sentences or no sentence found
+        if (sentenceIdx < 0) {
+          audioRef.current?.pause();
+          currentSentIdxRef.current = -1;
+          setCurrentSentenceIdx(-1);
+          setCurrentSentence(null);
+        }
+      }
+
+      // Handle segment change while in nav grace
+      if (seg !== playingSegRef.current && Date.now() >= navGraceRef.current) {
+        if (sentenceIdx >= 0) {
+          const s = job.sentences[sentenceIdx];
+          if (s.audioUrl && s.sentenceStatus === 'completed') {
+            loadSentenceAudio(seg, sentenceIdx, s.audioUrl, 0);
+          }
+        }
       }
 
       lastVideoTimeRef.current = videoTime;
     }, 250);
-  }, [correctDrift, loadAudioForSeg, getEffectiveRate]);
+  }, [loadSentenceAudio]);
 
   const stopSyncLoop = useCallback(() => {
     if (syncLoopRef.current) { clearInterval(syncLoopRef.current); syncLoopRef.current = null; }
   }, []);
 
+  // ── Poll a single job ─────────────────────────────────────────────────────
+  const pollJob = useCallback(async (seg: number, jobId: string) => {
+    while (true) {
+      await new Promise(r => setTimeout(r, POLL_MS));
+      try {
+        const s = await fetchStatus(jobId);
+        jobsRef.current.set(seg, {
+          jobId,
+          status:           s.status,
+          progress:         s.progress,
+          suggestedRate:    s.suggestedRate ?? null,
+          audioDurationSec: s.audioDurationSec ?? null,
+          sentences:        s.sentences ?? null,
+        });
+        syncJobs();
+        if (seg === activeSegRef.current) setProcessingProgress(s.progress || '');
+        if (s.status === 'completed' || s.status === 'failed') break;
+      } catch { break; }
+    }
+  }, [syncJobs]);
+
+  // ── Kick off a segment job ────────────────────────────────────────────────
+  const startSegJob = useCallback(async (seg: number, force = false) => {
+    const count = kickCountRef.current.get(seg) ?? 0;
+    if (!force && count > 0) return;
+    if (count >= MAX_RETRIES + 1) return;
+    kickCountRef.current.set(seg, count + 1);
+    lastRetryRef.current.set(seg, Date.now());
+    jobsRef.current.set(seg, {
+      jobId: '', status: 'processing',
+      progress: '⏳ جاري التحضير...', suggestedRate: null, audioDurationSec: null, sentences: null,
+    });
+    syncJobs();
+    try {
+      const jobId = await postProcess(url, seg, selectedVoice, selectedEngine);
+      const entry = jobsRef.current.get(seg);
+      if (entry) { entry.jobId = jobId; jobsRef.current.set(seg, entry); }
+      pollJob(seg, jobId);
+    } catch {
+      jobsRef.current.set(seg, {
+        jobId: '', status: 'failed',
+        progress: '❌ فشل الاتصال بالخادم', suggestedRate: null, audioDurationSec: null, sentences: null,
+      });
+      syncJobs();
+    }
+  }, [url, selectedVoice, selectedEngine, pollJob, syncJobs]);
+
   // ── Main translation loop ──────────────────────────────────────────────────
   const startTranslation = useCallback(async () => {
     if (!ytRef.current || !isValid || !selectedVoice) return;
 
-    stopRequestedRef.current = false;
-    waitingRef.current       = false;
-    lastVideoTimeRef.current = -1;
-    playingSegRef.current    = -1;
+    stopRequestedRef.current  = false;
+    waitingRef.current        = false;
+    lastVideoTimeRef.current  = -1;
+    playingSegRef.current     = -1;
+    currentSentIdxRef.current = -1;
+    navGraceRef.current       = 0;
     jobsRef.current.clear();
     kickCountRef.current.clear();
     lastRetryRef.current.clear();
@@ -579,6 +427,7 @@ export default function Home() {
     setHasStarted(true);
     setIsWaitingForProcess(false);
     setCurrentSentence(null);
+    setCurrentSentenceIdx(-1);
 
     const dur  = ytRef.current.getDuration() || duration;
     const step = stepRef.current;
@@ -605,7 +454,7 @@ export default function Home() {
           if (count <= MAX_RETRIES && Date.now() - lastRetry > 5000) startSegJob(seg, true);
         }
 
-        // Pre-fetch next buffers immediately once current segment completes — no time gating
+        // Pre-fetch next segment once current completes
         if (currentJob?.status === 'completed') {
           const nextSeg = seg + step;
           if (nextSeg < dur && !kickCountRef.current.has(nextSeg)) startSegJob(nextSeg);
@@ -630,14 +479,7 @@ export default function Home() {
             setIsWaitingForProcess(false);
             ytRef.current?.playVideo();
           }
-          // Only load audio if the sync loop didn't already handle it for this seg
-          if (playingSegRef.current !== seg && freshJob.audioUrl &&
-              seekHandledSegRef.current !== seg) {
-            loadAudioForSeg(seg, freshJob, videoTime);
-          }
-          // Reset the seek-handled guard once we've confirmed the seg is playing
-          if (playingSegRef.current === seg) seekHandledSegRef.current = -1;
-
+          // Sync loop handles audio switching — no need to load audio here
         } else if (freshJob.status === 'failed') {
           if (waitingRef.current && (kickCountRef.current.get(seg) ?? 0) > MAX_RETRIES) {
             waitingRef.current = false;
@@ -654,10 +496,11 @@ export default function Home() {
       setIsWaitingForProcess(false);
       waitingRef.current = false;
       setCurrentSentence(null);
+      setCurrentSentenceIdx(-1);
     };
 
     runLoop();
-  }, [isValid, selectedVoice, selectedEngine, url, duration, syncJobs, startSegJob, loadAudioForSeg, startSyncLoop, stopSyncLoop]);
+  }, [isValid, selectedVoice, selectedEngine, url, duration, syncJobs, startSegJob, startSyncLoop, stopSyncLoop]);
 
   const stopTranslation = useCallback(() => {
     stopRequestedRef.current = true;
@@ -666,10 +509,12 @@ export default function Home() {
     setIsRunning(false);
     setIsWaitingForProcess(false);
     setCurrentSentence(null);
+    setCurrentSentenceIdx(-1);
     if (ytRef.current) ytRef.current.pauseVideo();
-    if (audioRef.current) audioRef.current.pause();
-    activeSegRef.current  = -1;
-    playingSegRef.current = -1;
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current.src = ''; }
+    activeSegRef.current      = -1;
+    playingSegRef.current     = -1;
+    currentSentIdxRef.current = -1;
     setActiveSeg(-1);
   }, [stopSyncLoop]);
 
@@ -692,6 +537,14 @@ export default function Home() {
     await deleteCookiesReq();
     setHasCookies(false);
     toast({ title: 'تم حذف الكوكيز' });
+  };
+
+  // ── Segment sentence summary (for status display) ──────────────────────────
+  const getSentenceSummary = (job: SegJob) => {
+    if (!job.sentences) return null;
+    const total     = job.sentences.length;
+    const completed = job.sentences.filter(s => s.sentenceStatus === 'completed').length;
+    return { total, completed };
   };
 
   // ─── Render ───────────────────────────────────────────────────────────────
@@ -721,7 +574,6 @@ export default function Home() {
               className="bg-slate-800 border-slate-700 text-slate-100 placeholder:text-slate-500 text-left"
               dir="ltr"
             />
-            {/* Video title */}
             <AnimatePresence>
               {videoTitle && (
                 <motion.div
@@ -737,41 +589,14 @@ export default function Home() {
             </AnimatePresence>
           </div>
 
-          {/* Transcription info (Whisper only) */}
+          {/* Pipeline info */}
           <div className="flex items-center gap-2 bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/30">
-            <span className="text-base">🎙️</span>
-            <div>
-              <p className="text-xs font-medium text-slate-300">Whisper المحلي</p>
-              <p className="text-[11px] text-slate-500">يُنزّل الصوت → VAD → Whisper → جملة بجملة مع ضبط التوقيت</p>
+            <Mic className="w-4 h-4 text-violet-400 shrink-0" />
+            <div className="flex-1">
+              <p className="text-xs font-medium text-slate-300">معالجة متوازية جملة بجملة</p>
+              <p className="text-[11px] text-slate-500">Whisper → كل جملة تُعالج باستقلالية وتوازي → ملف صوتي خاص لكل جملة</p>
             </div>
-            <span className="mr-auto text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full shrink-0">مجاني</span>
-          </div>
-
-          {/* Buffer System */}
-          <div className="space-y-1.5">
-            <label className="text-xs text-slate-400 font-medium flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5" />
-              نظام Buffer المتداخل
-            </label>
-            <div className="grid grid-cols-4 gap-1.5">
-              {BUFFER_SYSTEMS.map(sys => (
-                <button
-                  key={sys.id}
-                  onClick={() => { setBufferSystemId(sys.id as BufferSystemId); stepRef.current = sys.step; }}
-                  disabled={isRunning}
-                  className={`p-2 rounded-lg border text-center transition-all ${
-                    bufferSystemId === sys.id
-                      ? 'border-violet-500 bg-violet-500/10 text-violet-200'
-                      : 'border-slate-700 bg-slate-800/50 text-slate-400 hover:border-slate-600'
-                  } ${isRunning ? 'opacity-50 cursor-not-allowed' : ''}`}
-                >
-                  <div className="font-bold text-xs">{sys.label}</div>
-                  <div className="text-[10px] opacity-60 mt-0.5">كل {sys.step}ث</div>
-                  <div className="text-[9px] opacity-40 mt-0.5">تداخل {sys.overlap}ث</div>
-                </button>
-              ))}
-            </div>
-            <div className="text-[10px] text-slate-600 px-1">{activeBufferSys.desc}</div>
+            <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full shrink-0">مجاني</span>
           </div>
 
           {/* Translation Engine */}
@@ -818,46 +643,6 @@ export default function Home() {
             </Select>
           </div>
 
-          {/* Speed Controls */}
-          <div className="space-y-2">
-            <label className="text-xs text-slate-400 font-medium flex items-center gap-1.5">
-              <Gauge className="w-3.5 h-3.5" />
-              سرعة الصوت
-            </label>
-
-            <div className="flex items-center justify-between bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/50">
-              <div className="flex items-center gap-2">
-                <Zap className="w-3.5 h-3.5 text-amber-400" />
-                <div>
-                  <div className="text-xs font-medium text-slate-200">سرعة تلقائية</div>
-                  <div className="text-[10px] text-slate-500">الصوت مضبوط مسبقاً جملة بجملة عبر atempo</div>
-                </div>
-              </div>
-              <Switch
-                checked={autoSpeed}
-                onCheckedChange={setAutoSpeed}
-                disabled={isRunning}
-              />
-            </div>
-
-            <div className={`space-y-1.5 transition-opacity ${autoSpeed ? 'opacity-40 pointer-events-none' : ''}`}>
-              <div className="flex items-center justify-between px-1">
-                <span className="text-[10px] text-slate-500">سرعة يدوية</span>
-                <span className="text-violet-400 font-mono text-xs bg-violet-900/30 px-2 py-0.5 rounded-full">
-                  {manualSpeed.toFixed(1)}x
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[10px] text-slate-500 font-mono shrink-0">0.8x</span>
-                <Slider
-                  value={[manualSpeed]} min={0.8} max={2.0} step={0.1}
-                  onValueChange={([v]) => setManualSpeed(Math.round(v * 10) / 10)}
-                  className="flex-1"
-                />
-                <span className="text-[10px] text-slate-500 font-mono shrink-0">2.0x</span>
-              </div>
-            </div>
-          </div>
         </Card>
 
         {/* YouTube Player */}
@@ -891,7 +676,7 @@ export default function Home() {
                         <Volume2 className="w-5 h-5 text-violet-400 absolute inset-0 m-auto" />
                       </div>
                       <div>
-                        <p className="text-white font-semibold text-base">جاري معالجة الفيديو</p>
+                        <p className="text-white font-semibold text-base">جاري معالجة الجمل</p>
                         <p className="text-slate-300 text-sm mt-1">{processingProgress || 'يتم تحضير الترجمة العربية...'}</p>
                         <p className="text-slate-500 text-xs mt-1">سيبدأ الفيديو تلقائياً بعد الانتهاء</p>
                       </div>
@@ -906,7 +691,6 @@ export default function Home() {
                   </motion.div>
                 )}
               </AnimatePresence>
-
             </div>
           </Card>
         )}
@@ -956,28 +740,33 @@ export default function Home() {
                   </div>
                 </div>
 
-                {/* Sentence navigation buttons */}
-                {currentSentenceIdx >= 0 && (
-                  <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-700/50">
-                    <button
-                      onClick={() => jumpToSentence(-1)}
-                      className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
-                    >
-                      <SkipBack className="w-3.5 h-3.5" />
-                      الجملة السابقة
-                    </button>
-                    <span className="text-xs text-slate-600">
-                      {currentSentenceIdx + 1} / {jobs.get(playingSegRef.current)?.sentences?.length ?? '?'}
-                    </span>
-                    <button
-                      onClick={() => jumpToSentence(1)}
-                      className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
-                    >
-                      الجملة التالية
-                      <SkipForward className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
+                {/* Sentence navigation */}
+                <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-700/50">
+                  <button
+                    onClick={() => jumpToSentence(-1)}
+                    disabled={currentSentenceIdx <= 0}
+                    className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
+                  >
+                    <SkipBack className="w-3.5 h-3.5" />
+                    السابقة
+                  </button>
+                  <span className="text-xs text-slate-600 font-mono">
+                    {currentSentenceIdx >= 0
+                      ? `${currentSentenceIdx + 1} / ${jobs.get(playingSegRef.current)?.sentences?.length ?? '?'}`
+                      : '—'}
+                  </span>
+                  <button
+                    onClick={() => jumpToSentence(1)}
+                    disabled={(() => {
+                      const job = jobs.get(playingSegRef.current);
+                      return !job?.sentences || currentSentenceIdx >= job.sentences.length - 1;
+                    })()}
+                    className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
+                  >
+                    التالية
+                    <SkipForward className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </Card>
             </motion.div>
           )}
@@ -995,7 +784,7 @@ export default function Home() {
                 <Play className="w-4 h-4" />
                 شغّل مع الترجمة العربية
                 <span className="text-xs opacity-60">
-                  (🎙️ Whisper + {TRANSLATION_ENGINES.find(e => e.value === selectedEngine)?.label})
+                  ({TRANSLATION_ENGINES.find(e => e.value === selectedEngine)?.label})
                 </span>
               </Button>
             ) : (
@@ -1017,33 +806,77 @@ export default function Home() {
           />
         )}
 
-        {/* Buffer segments status */}
+        {/* Segments status — shows per-sentence progress */}
         {hasStarted && jobs.size > 0 && (
-          <div className="space-y-1.5">
-            <p className="text-xs text-slate-500 font-medium">حالة Buffers</p>
-            <div className="flex flex-wrap gap-1.5">
-              {[...jobs.entries()].sort((a, b) => a[0] - b[0]).map(([seg, job], idx) => {
-                const bufLabel = idx === 0 ? 'A' : idx === 1 ? 'B' : idx === 2 ? 'C' : `${idx + 1}`;
-                const sentCount = job.sentences?.length ?? null;
+          <div className="space-y-2">
+            <p className="text-xs text-slate-500 font-medium flex items-center gap-1.5">
+              <Clock className="w-3 h-3" />
+              حالة المقاطع
+            </p>
+            <div className="space-y-2">
+              {[...jobs.entries()].sort((a, b) => a[0] - b[0]).map(([seg, job]) => {
+                const summary = getSentenceSummary(job);
+                const isActive = activeSeg === seg;
                 return (
                   <div
                     key={seg}
-                    className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs transition-all ${
-                      activeSeg === seg
-                        ? 'bg-violet-500/20 border border-violet-500/40 text-violet-300'
+                    className={`rounded-lg border p-2.5 transition-all ${
+                      isActive
+                        ? 'bg-violet-500/10 border-violet-500/30'
                         : job.status === 'completed'
-                        ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-400'
+                        ? 'bg-emerald-500/5 border-emerald-500/15'
                         : job.status === 'failed'
-                        ? 'bg-red-500/10 border border-red-500/20 text-red-400'
-                        : 'bg-slate-800 border border-slate-700 text-slate-400'
+                        ? 'bg-red-500/5 border-red-500/15'
+                        : 'bg-slate-800/50 border-slate-700/50'
                     }`}
                   >
-                    {job.status === 'completed' ? <CheckCircle2 className="w-3 h-3" /> :
-                     job.status === 'processing' ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
-                    <span className="font-bold text-[10px] opacity-60">Buffer {bufLabel}</span>
-                    <span>{segLabel(seg)}</span>
-                    {sentCount !== null && (
-                      <span className="text-[9px] opacity-50">{sentCount} جملة</span>
+                    {/* Segment header */}
+                    <div className="flex items-center justify-between mb-1.5">
+                      <div className="flex items-center gap-1.5">
+                        {job.status === 'completed'
+                          ? <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                          : job.status === 'processing'
+                          ? <Loader2 className="w-3 h-3 animate-spin text-violet-400" />
+                          : <span className="w-3 h-3 text-red-400 text-xs">✕</span>}
+                        <span className={`text-xs font-medium ${isActive ? 'text-violet-300' : 'text-slate-400'}`}>
+                          {segLabel(seg)}
+                        </span>
+                      </div>
+                      {summary && (
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          {summary.completed}/{summary.total} جملة
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Per-sentence status dots */}
+                    {job.sentences && job.sentences.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {job.sentences.map((s, i) => (
+                          <div
+                            key={i}
+                            title={s.arabicText || `جملة ${i + 1}`}
+                            className={`w-5 h-5 rounded text-[9px] flex items-center justify-center border transition-all ${
+                              s.sentenceStatus === 'completed'
+                                ? (currentSentenceIdx === i && playingSegRef.current === seg)
+                                  ? 'bg-violet-500/30 border-violet-400 text-violet-200'
+                                  : 'bg-emerald-500/20 border-emerald-500/30 text-emerald-400'
+                                : s.sentenceStatus === 'failed'
+                                ? 'bg-red-500/20 border-red-500/30 text-red-400'
+                                : s.sentenceStatus === 'tts' || s.sentenceStatus === 'translating'
+                                ? 'bg-amber-500/20 border-amber-500/30 text-amber-400 animate-pulse'
+                                : 'bg-slate-700/50 border-slate-600/50 text-slate-500'
+                            }`}
+                          >
+                            {statusLabel(s.sentenceStatus)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Progress text while processing */}
+                    {job.status === 'processing' && isActive && job.progress && (
+                      <p className="text-[10px] text-slate-500 mt-1.5">{job.progress}</p>
                     )}
                   </div>
                 );
@@ -1092,7 +925,7 @@ export default function Home() {
                   <Textarea
                     value={cookieText}
                     onChange={e => setCookieText(e.target.value)}
-                    placeholder="# Netscape HTTP Cookie File&#10;.youtube.com  TRUE  /  ..."
+                    placeholder={"# Netscape HTTP Cookie File\n.youtube.com  TRUE  /  ..."}
                     className="bg-slate-800 border-slate-700 text-slate-100 placeholder:text-slate-600 font-mono text-xs h-24 resize-none"
                     dir="ltr"
                   />

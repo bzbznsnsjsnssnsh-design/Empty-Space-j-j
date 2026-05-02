@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto";
 
 export type JobStatus = "pending" | "processing" | "completed" | "failed";
+export type SentenceStatus = "pending" | "translating" | "tts" | "completed" | "failed";
 
 export interface StoredSentence {
   videoStart: number;
@@ -8,6 +9,9 @@ export interface StoredSentence {
   arabicText: string;
   audioStart: number;
   audioEnd: number;
+  audioUrl?: string;
+  audioDuration?: number;
+  sentenceStatus?: SentenceStatus;
 }
 
 export interface Job {

@@ -7,7 +7,7 @@ import { existsSync } from "fs";
 import { readdirSync } from "fs";
 import { createReadStream } from "fs";
 import { logger } from "../../lib/logger.js";
-import { updateJob, type StoredSentence } from "./jobs.js";
+import { updateJob, getJob, type StoredSentence } from "./jobs.js";
 import { synthesizeEdgeTTS, EDGE_TTS_VOICES } from "./edge-tts.js";
 import { hasCookies, getCookiesPath } from "./cookies.js";
 import OpenAI from "openai";
@@ -56,10 +56,12 @@ const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY || "dummy",
 });
 
-const audioJobMap = new Map<string, string>();
+// ── Per-sentence audio file paths ──────────────────────────────────────────────
+// Maps jobId → (sentenceIdx → absoluteFilePath)
+const sentenceAudioMap = new Map<string, Map<number, string>>();
 
-export function getAudioPath(jobId: string): string | undefined {
-  return audioJobMap.get(jobId);
+export function getSentenceAudioPath(jobId: string, idx: number): string | undefined {
+  return sentenceAudioMap.get(jobId)?.get(idx);
 }
 
 export { EDGE_TTS_VOICES as TTS_VOICES };
@@ -231,32 +233,6 @@ async function applyAtempo(inputPath: string, rate: number, outputPath: string):
   ], { timeout: 30_000 });
 }
 
-async function concatAudioFiles(audioPaths: string[], outputPath: string): Promise<void> {
-  if (audioPaths.length === 0) throw new Error("لا توجد ملفات صوتية للدمج");
-
-  if (audioPaths.length === 1) {
-    await execFileAsync("ffmpeg", [
-      "-i", audioPaths[0],
-      "-c:a", "libmp3lame", "-q:a", "5",
-      "-y", outputPath,
-    ], { timeout: 30_000 });
-    return;
-  }
-
-  const listPath = outputPath + ".list.txt";
-  const listContent = audioPaths.map(p => `file '${p}'`).join("\n");
-  await writeFile(listPath, listContent, "utf8");
-
-  await execFileAsync("ffmpeg", [
-    "-f", "concat", "-safe", "0",
-    "-i", listPath,
-    "-c:a", "libmp3lame", "-q:a", "5",
-    "-y", outputPath,
-  ], { timeout: 60_000 });
-
-  try { await unlink(listPath); } catch {}
-}
-
 const whisperScriptPath = join(
   workspaceRoot, "artifacts", "api-server", "src", "whisper_local.py"
 );
@@ -386,6 +362,10 @@ export async function getVideoInfo(videoUrl: string): Promise<{ title: string | 
   }
 }
 
+// ── NEW: Parallel per-sentence processing ─────────────────────────────────────
+// Each sentence is translated + TTS'd in PARALLEL via Promise.all.
+// Each sentence gets its own audio file (no concatenation).
+// Sentence audio files are served via /api/translate/sentence-audio/:jobId/:idx
 export async function processVideoSegment(options: ProcessOptions): Promise<void> {
   const {
     jobId,
@@ -397,9 +377,9 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
   const tmpDir = await mkdtemp(join(tmpdir(), "vt-"));
   const audioInputPath = join(tmpDir, `${jobId}-input.mp3`);
-  const audioOutputPath = join(tmpDir, `${jobId}-output.mp3`);
 
-  const tempSentenceFiles: string[] = [];
+  const perSentenceMap = new Map<number, string>();
+  sentenceAudioMap.set(jobId, perSentenceMap);
 
   try {
     const cookiesAvailable = await hasCookies();
@@ -410,149 +390,147 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
       translationEngine === "google"       ? "Google Translate" :
       translationEngine === "pollinations" ? "Pollinations AI"  : "OpenAI GPT";
 
-    logger.info({ jobId, startTime, translationEngine }, "Starting per-sentence processing");
+    logger.info({ jobId, startTime, translationEngine }, "Starting parallel per-sentence processing");
 
     // ── Step 1: تنزيل الصوت ──────────────────────────────────────────────────
-
     updateJob(jobId, { status: "processing", progress: "⬇️ تنزيل الصوت من الفيديو..." });
     await downloadAudioSegment(safeUrl, startTime, audioInputPath, cookiesArgs);
     if (!existsSync(audioInputPath)) throw new Error("فشل تنزيل الصوت");
 
     // ── Step 2: Whisper → جمل مع توقيتات ────────────────────────────────────
-
     const firstRun = !localWhisperReady;
     updateJob(jobId, {
       progress: firstRun
         ? "🎙️ تحميل نموذج Whisper (مرة واحدة فقط)..."
-        : "🎙️ تحليل الصوت وتقطيعه إلى جمل (VAD → Whisper)..."
+        : "🎙️ تحليل الصوت وتقطيعه إلى جمل...",
     });
 
     const whisperSentences = await transcribeLocalWhisperJSON(audioInputPath, "tiny");
+    if (whisperSentences.length === 0) throw new Error("لم يُكتشف كلام في هذا المقطع");
 
-    if (whisperSentences.length === 0) {
-      throw new Error("لم يُكتشف كلام في هذا المقطع");
-    }
-
-    logger.info({ jobId, sentenceCount: whisperSentences.length }, "Whisper sentences");
+    logger.info({ jobId, sentenceCount: whisperSentences.length }, "Whisper sentences found");
     const transcript = whisperSentences.map(s => s.text).join(" ");
-    updateJob(jobId, { transcript, progress: `🌍 ترجمة ${whisperSentences.length} جملة (${engineLabel})...` });
 
-    // ── Step 3: ترجمة وتوليد صوت لكل جملة ─────────────────────────────────
+    // ── Step 3: تهيئة الجمل بحالة pending ──────────────────────────────────
+    const pendingSentences: StoredSentence[] = whisperSentences.map(ws => ({
+      videoStart: ws.start,
+      videoEnd: ws.end,
+      arabicText: "",
+      audioStart: 0,
+      audioEnd: 0,
+      audioUrl: undefined,
+      audioDuration: undefined,
+      sentenceStatus: "pending" as const,
+    }));
 
-    const storedSentences: StoredSentence[] = [];
-    const sentenceAudioPaths: string[] = [];
-    let cumulativeAudioTime = 0;
-    const allTranslations: string[] = [];
-
-    for (let i = 0; i < whisperSentences.length; i++) {
-      const ws = whisperSentences[i];
-      const originalDuration = Math.max(0.1, ws.end - ws.start);
-
-      updateJob(jobId, {
-        progress: `🌍 ترجمة الجملة ${i + 1}/${whisperSentences.length}...`,
-      });
-
-      const arabicText = await translateText(ws.text, translationEngine, jobId);
-      allTranslations.push(arabicText);
-
-      updateJob(jobId, {
-        progress: `🔊 توليد الصوت للجملة ${i + 1}/${whisperSentences.length}...`,
-      });
-
-      const ttsRaw = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
-      const ttsAdjusted = join(tmpDir, `${jobId}-s${i}-adj.mp3`);
-      tempSentenceFiles.push(ttsRaw, ttsAdjusted);
-
-      try {
-        await synthesizeEdgeTTS(arabicText, voice, 1.0, ttsRaw);
-      } catch (ttsErr: any) {
-        logger.warn({ jobId, i, err: ttsErr?.message }, "TTS sentence failed, skipping");
-        continue;
-      }
-
-      if (!existsSync(ttsRaw)) continue;
-
-      const ttsDuration = await getAudioDuration(ttsRaw);
-      if (ttsDuration <= 0) continue;
-
-      // ── حساب سرعة التشغيل: atempo = T_tts / T_original ─────────────────
-      // إذا TTS أطول من الأصل → نسرّع (atempo > 1)
-      // إذا TTS أقصر من الأصل → نبطئ (atempo < 1)
-      const rawAtempo = ttsDuration / originalDuration;
-      const clampedAtempo = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
-
-      logger.info(
-        { jobId, sentence: i, originalDuration, ttsDuration, rawAtempo, clampedAtempo },
-        "Per-sentence atempo"
-      );
-
-      let finalAudioPath = ttsRaw;
-
-      if (Math.abs(clampedAtempo - 1.0) > 0.04) {
-        try {
-          await applyAtempo(ttsRaw, clampedAtempo, ttsAdjusted);
-          if (existsSync(ttsAdjusted)) {
-            finalAudioPath = ttsAdjusted;
-          }
-        } catch (atempoErr: any) {
-          logger.warn({ jobId, i, err: atempoErr?.message }, "atempo failed, using raw");
-        }
-      }
-
-      const finalDuration = await getAudioDuration(finalAudioPath);
-
-      storedSentences.push({
-        videoStart: ws.start,
-        videoEnd: ws.end,
-        arabicText,
-        audioStart: cumulativeAudioTime,
-        audioEnd: cumulativeAudioTime + finalDuration,
-      });
-
-      cumulativeAudioTime += finalDuration;
-      sentenceAudioPaths.push(finalAudioPath);
-    }
-
-    if (sentenceAudioPaths.length === 0) {
-      throw new Error("فشل توليد الصوت لجميع الجمل");
-    }
-
-    // ── Step 4: دمج كل الجمل في ملف واحد ───────────────────────────────────
-
-    updateJob(jobId, { progress: `🔗 دمج ${sentenceAudioPaths.length} جملة في ملف واحد...` });
-    await concatAudioFiles(sentenceAudioPaths, audioOutputPath);
-
-    if (!existsSync(audioOutputPath)) throw new Error("فشل دمج الصوت");
-
-    const totalDuration = await getAudioDuration(audioOutputPath);
-    const translation = allTranslations.join(" ");
-
-    audioJobMap.set(jobId, audioOutputPath);
     updateJob(jobId, {
-      status: "completed",
-      progress: `✅ اكتمل — ${storedSentences.length} جملة جاهزة للتشغيل`,
-      translation,
-      suggestedRate: 1.0,
-      audioDurationSec: totalDuration,
-      sentences: storedSentences,
+      transcript,
+      sentences: pendingSentences,
+      progress: `🔄 معالجة ${whisperSentences.length} جملة بالتوازي (${engineLabel})...`,
     });
 
-    logger.info({ jobId, sentences: storedSentences.length, totalDuration }, "Processing complete");
+    // ── Step 4: معالجة كل الجمل بالتوازي ───────────────────────────────────
+    let completedCount = 0;
+
+    await Promise.all(whisperSentences.map(async (ws, i) => {
+      try {
+        // Mark as translating
+        const j1 = getJob(jobId);
+        if (j1?.sentences) {
+          j1.sentences[i] = { ...j1.sentences[i], sentenceStatus: "translating" };
+          updateJob(jobId, { sentences: [...j1.sentences] });
+        }
+
+        const arabicText = await translateText(ws.text, translationEngine, jobId);
+
+        // Mark as TTS
+        const j2 = getJob(jobId);
+        if (j2?.sentences) {
+          j2.sentences[i] = { ...j2.sentences[i], arabicText, sentenceStatus: "tts" };
+          updateJob(jobId, { sentences: [...j2.sentences] });
+        }
+
+        const ttsRaw   = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
+        const ttsFinal = join(tmpDir, `${jobId}-s${i}-final.mp3`);
+
+        await synthesizeEdgeTTS(arabicText, voice, 1.0, ttsRaw);
+        if (!existsSync(ttsRaw)) throw new Error("فشل توليد الصوت");
+
+        const ttsDuration      = await getAudioDuration(ttsRaw);
+        if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
+
+        const originalDuration = Math.max(0.1, ws.end - ws.start);
+        const rawAtempo        = ttsDuration / originalDuration;
+        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+
+        logger.info({ jobId, i, originalDuration, ttsDuration, clampedAtempo }, "Sentence atempo");
+
+        let usedPath = ttsRaw;
+        if (Math.abs(clampedAtempo - 1.0) > 0.04) {
+          try {
+            await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
+            if (existsSync(ttsFinal)) {
+              usedPath = ttsFinal;
+              try { await unlink(ttsRaw); } catch {}
+            }
+          } catch (atempoErr: any) {
+            logger.warn({ jobId, i, err: atempoErr?.message }, "atempo failed, using raw");
+          }
+        }
+
+        const finalDuration = await getAudioDuration(usedPath);
+        perSentenceMap.set(i, usedPath);
+        completedCount++;
+
+        // Mark sentence as completed with its individual audio URL
+        const j3 = getJob(jobId);
+        if (j3?.sentences) {
+          j3.sentences[i] = {
+            videoStart:     ws.start,
+            videoEnd:       ws.end,
+            arabicText,
+            audioStart:     0,
+            audioEnd:       finalDuration,
+            audioUrl:       `/api/translate/sentence-audio/${jobId}/${i}`,
+            audioDuration:  finalDuration,
+            sentenceStatus: "completed",
+          };
+          updateJob(jobId, {
+            sentences: [...j3.sentences],
+            progress:  `✅ ${completedCount}/${whisperSentences.length} جملة جاهزة`,
+          });
+        }
+
+      } catch (err: any) {
+        logger.warn({ jobId, i, err: err?.message }, "Sentence failed");
+        const j = getJob(jobId);
+        if (j?.sentences) {
+          j.sentences[i] = { ...j.sentences[i], sentenceStatus: "failed" };
+          updateJob(jobId, { sentences: [...j.sentences] });
+        }
+      }
+    }));
+
+    if (perSentenceMap.size === 0) throw new Error("فشل معالجة جميع الجمل");
+
+    const finalSentences = getJob(jobId)?.sentences ?? [];
+    const totalAudioDuration = finalSentences.reduce((sum, s) => sum + (s.audioDuration ?? 0), 0);
+
+    updateJob(jobId, {
+      status:          "completed",
+      progress:        `✅ ${perSentenceMap.size}/${whisperSentences.length} جملة جاهزة للتشغيل`,
+      suggestedRate:   1.0,
+      audioDurationSec: totalAudioDuration,
+    });
+
+    logger.info({ jobId, ready: perSentenceMap.size, total: whisperSentences.length }, "Parallel processing complete");
 
   } catch (err: any) {
     const msg = err?.message || "خطأ غير معروف";
-    logger.error({ jobId, err: msg }, "Processing failed");
-    updateJob(jobId, {
-      status: "failed",
-      progress: `❌ ${msg}`,
-      error: msg,
-    });
+    logger.error({ jobId, err: msg }, "Parallel processing failed");
+    updateJob(jobId, { status: "failed", progress: `❌ ${msg}`, error: msg });
   } finally {
-    try {
-      if (existsSync(audioInputPath)) await unlink(audioInputPath);
-    } catch {}
-    for (const f of tempSentenceFiles) {
-      try { if (existsSync(f)) await unlink(f); } catch {}
-    }
+    // Only delete the downloaded input — keep per-sentence finals for serving
+    try { if (existsSync(audioInputPath)) await unlink(audioInputPath); } catch {}
   }
 }
