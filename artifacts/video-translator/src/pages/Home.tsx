@@ -200,7 +200,11 @@ export default function Home() {
   const playingSegRef     = useRef<number>(-1);
   const syncLoopRef       = useRef<ReturnType<typeof setInterval> | null>(null);
   // Set to true only when jumpToSentence triggers a seek — tells sync loop to snap to sentence start
-  const isSentenceNavRef  = useRef(false);
+  const isSentenceNavRef    = useRef(false);
+  // Tracks the pending canplay listener so we can cancel it before adding a new one
+  const pendingCanplayRef   = useRef<(() => void) | null>(null);
+  // Tracks which segment the sync loop last handled a seek for — prevents runLoop double-load
+  const seekHandledSegRef   = useRef<number>(-1);
 
   // ── state ─────────────────────────────────────────────────────────────────
   const [jobs,               setJobs]               = useState<Map<number, SegJob>>(new Map());
@@ -335,30 +339,43 @@ export default function Home() {
     }
   }, [url, selectedVoice, selectedEngine, pollJob, syncJobs]);
 
+  // ── Cancel any pending canplay listener ──────────────────────────────────
+  const cancelPendingLoad = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio && pendingCanplayRef.current) {
+      audio.removeEventListener('canplay', pendingCanplayRef.current);
+      pendingCanplayRef.current = null;
+    }
+  }, []);
+
   // ── Load & play audio for a segment ──────────────────────────────────────
   const loadAudioForSeg = useCallback((
     seg: number, job: SegJob, videoTime: number, seekSnap = false
   ) => {
     if (!audioRef.current || !job.audioUrl) return;
     const audio = audioRef.current;
+
+    // Cancel any pending canplay listener from a previous load to prevent double-play
+    cancelPendingLoad();
+
     const relTime = Math.max(0, videoTime - seg);
     playingSegRef.current = seg;
 
     const rate = getEffectiveRate(job);
-
-    // Use sentence-aware offset: snap to sentence start on seek, interpolate otherwise
     const audioOffset = getAudioOffsetForVideoTime(job.sentences, relTime, seekSnap);
 
     const onReady = () => {
+      pendingCanplayRef.current = null;
       audio.playbackRate = rate;
       if (audioOffset > 0.05)
         audio.currentTime = Math.min(audioOffset, (audio.duration || 999) - 0.1);
       audio.play().catch(() => {});
     };
+    pendingCanplayRef.current = onReady;
     audio.addEventListener('canplay', onReady, { once: true });
     audio.src = job.audioUrl;
     audio.load();
-  }, [getEffectiveRate]);
+  }, [getEffectiveRate, cancelPendingLoad]);
 
   // ── Correct audio drift ────────────────────────────────────────────────────
   const correctDrift = useCallback((videoTime: number) => {
@@ -452,13 +469,17 @@ export default function Home() {
         if (job?.status === 'completed' && job.audioUrl) {
           const audio = audioRef.current;
           if (audio) {
-            // Snap to sentence start only for sentence-nav buttons; interpolate for regular seek
             const snap = isSentenceNavRef.current;
             isSentenceNavRef.current = false;
 
+            // Mark this seg as handled by sync loop so runLoop won't double-load it
+            seekHandledSegRef.current = newSeg;
+
             if (playingSegRef.current === newSeg) {
-              const relTime    = Math.max(0, videoTime - newSeg);
-              const offset     = getAudioOffsetForVideoTime(job.sentences, relTime, snap);
+              // Same segment — cancel any pending canplay load then seek directly
+              cancelPendingLoad();
+              const relTime = Math.max(0, videoTime - newSeg);
+              const offset  = getAudioOffsetForVideoTime(job.sentences, relTime, snap);
               audio.currentTime = Math.min(offset, (audio.duration || 999) - 0.1);
               audio.play().catch(() => {});
             } else {
@@ -466,6 +487,8 @@ export default function Home() {
             }
           }
         } else {
+          // No audio ready — pause and let runLoop handle it when job completes
+          cancelPendingLoad();
           if (audioRef.current) audioRef.current.pause();
         }
       } else {
@@ -548,9 +571,13 @@ export default function Home() {
             setIsWaitingForProcess(false);
             ytRef.current?.playVideo();
           }
-          if (playingSegRef.current !== seg && freshJob.audioUrl) {
+          // Only load audio if the sync loop didn't already handle it for this seg
+          if (playingSegRef.current !== seg && freshJob.audioUrl &&
+              seekHandledSegRef.current !== seg) {
             loadAudioForSeg(seg, freshJob, videoTime);
           }
+          // Reset the seek-handled guard once we've confirmed the seg is playing
+          if (playingSegRef.current === seg) seekHandledSegRef.current = -1;
 
         } else if (freshJob.status === 'failed') {
           if (waitingRef.current && (kickCountRef.current.get(seg) ?? 0) > MAX_RETRIES) {
