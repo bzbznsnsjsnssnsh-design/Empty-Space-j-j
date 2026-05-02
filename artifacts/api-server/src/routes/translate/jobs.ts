@@ -2,13 +2,6 @@ import { randomUUID } from "crypto";
 
 export type JobStatus = "pending" | "processing" | "completed" | "failed";
 
-export interface Sentence {
-  start: number;
-  end: number;
-  text: string;
-  arabic: string;
-}
-
 export interface Job {
   jobId: string;
   status: JobStatus;
@@ -21,8 +14,6 @@ export interface Job {
   createdAt: number;
   suggestedRate: number | null;
   audioDurationSec: number | null;
-  sentences: Sentence[] | null;
-  currentSentenceIdx: number | null;
 }
 
 const jobs = new Map<string, Job>();
@@ -60,8 +51,6 @@ export function createJob(startTime: number): Job {
     createdAt: Date.now(),
     suggestedRate: null,
     audioDurationSec: null,
-    sentences: null,
-    currentSentenceIdx: null,
   };
   jobs.set(jobId, job);
   return job;

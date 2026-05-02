@@ -28,6 +28,8 @@ export interface ProcessVideoRequest {
   startTime: number;
   /** Edge TTS voice name */
   voice: string;
+  /** Speech speed multiplier (auto-calculated if omitted) */
+  speed?: number;
   /** Translation engine to use (openai, google, pollinations) */
   translationEngine?: ProcessVideoRequestTranslationEngine;
   /** Skip captions and extract audio directly for AI transcription */
@@ -60,7 +62,6 @@ export interface JobStatusResponse {
   error?: string | null;
   startTime?: number | null;
   suggestedRate?: number | null;
-  audioDurationSec?: number | null;
 }
 
 export interface TtsVoice {

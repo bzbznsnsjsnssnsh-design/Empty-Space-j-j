@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Advanced audio transcription pipeline with per-sentence timestamps:
+Advanced audio transcription pipeline:
   Audio Input
   -> VAD (صافي الصوت / إزالة الصمت)
-  -> faster-whisper (تفريغ النص + توقيت جملة بجملة)
+  -> faster-whisper (تفريغ النص + توقيت كلمة بكلمة)
+  -> Alignment (توقيت دقيق من خلال word_timestamps)
   -> Post-processing (تنظيف وتحسين النص)
-  -> Output JSON: {"sentences": [{"start": float, "end": float, "text": str}]}
+  -> Output (نص نظيف على stdout)
 
 Usage: python3 whisper_local.py <audio_file> [model_size]
 Exit codes: 0=ok, 2=no speech
@@ -13,7 +14,6 @@ Exit codes: 0=ok, 2=no speech
 import sys
 import os
 import re
-import json
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -39,8 +39,7 @@ def post_process(text: str) -> str:
     return result.strip()
 
 
-def transcribe(audio_path: str, model_size: str = "tiny") -> list:
-    """Returns list of sentence dicts: {start, end, text}"""
+def transcribe(audio_path: str, model_size: str = "tiny") -> str:
     from faster_whisper import WhisperModel
 
     file_size = os.path.getsize(audio_path)
@@ -74,7 +73,7 @@ def transcribe(audio_path: str, model_size: str = "tiny") -> list:
         file=sys.stderr,
     )
 
-    sentences = []
+    all_texts = []
     total_words = 0
 
     for seg in segments:
@@ -92,17 +91,16 @@ def transcribe(audio_path: str, model_size: str = "tiny") -> list:
             f"[pipeline] [{seg.start:.1f}-{seg.end:.1f}] words={word_count} | {cleaned[:60]}",
             file=sys.stderr,
         )
-        sentences.append({
-            "start": round(seg.start, 3),
-            "end": round(seg.end, 3),
-            "text": cleaned,
-        })
+        all_texts.append(cleaned)
+
+    result = " ".join(all_texts)
+    result = re.sub(r"\s+", " ", result).strip()
 
     print(
-        f"[pipeline] done segs={len(sentences)} words={total_words}",
+        f"[pipeline] done segs={len(all_texts)} words={total_words} chars={len(result)}",
         file=sys.stderr,
     )
-    return sentences
+    return result
 
 
 if __name__ == "__main__":
@@ -119,7 +117,7 @@ if __name__ == "__main__":
 
     result = transcribe(audio_file, model_size)
     if result:
-        print(json.dumps({"sentences": result}), end="")
+        print(result, end="")
     else:
-        print(json.dumps({"sentences": []}), end="")
+        print("[no speech detected]", end="")
         sys.exit(2)

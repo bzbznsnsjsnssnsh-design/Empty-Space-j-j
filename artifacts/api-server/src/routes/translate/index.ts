@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { createReadStream, existsSync } from "fs";
-import { logger } from "../../lib/logger.js";
+import { ProcessVideoBody, GetJobStatusParams, GetAudioParams } from "@workspace/api-zod";
 import { createJob, getJob } from "./jobs.js";
 import { processVideoSegment, getAudioPath, TTS_VOICES } from "./processor.js";
 import { saveCookies, deleteCookies, hasCookies } from "./cookies.js";
@@ -36,48 +36,35 @@ router.delete("/translate/cookies", async (_req, res) => {
 });
 
 router.post("/translate/process", async (req, res) => {
-  const { videoUrl, startTime, voice, translationEngine } = req.body as {
-    videoUrl?: string;
-    startTime?: number;
-    voice?: string;
-    translationEngine?: string;
-  };
-
-  if (!videoUrl || typeof videoUrl !== "string" || videoUrl.trim().length < 5) {
-    res.status(400).json({ error: "validation_error", message: "videoUrl مطلوب" });
-    return;
-  }
-  if (typeof startTime !== "number" || isNaN(startTime) || startTime < 0) {
-    res.status(400).json({ error: "validation_error", message: "startTime يجب أن يكون رقماً موجباً" });
-    return;
-  }
-  if (!voice || typeof voice !== "string") {
-    res.status(400).json({ error: "validation_error", message: "voice مطلوب" });
+  const parsed = ProcessVideoBody.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "validation_error", message: parsed.error.message });
     return;
   }
 
+  const { videoUrl, startTime, voice, translationEngine, forceAudioExtraction } = parsed.data;
   const job = createJob(startTime);
-  logger.info({ jobId: job.jobId, videoUrl: videoUrl.slice(0, 60), startTime }, "Job created");
 
   processVideoSegment({
     jobId: job.jobId,
-    videoUrl: videoUrl.trim(),
+    videoUrl,
     startTime,
     voice,
-    translationEngine: (translationEngine as any) || "google",
+    translationEngine: translationEngine as any,
+    forceAudioExtraction,
   }).catch(() => {});
 
   res.json({ jobId: job.jobId, status: job.status, message: "بدأت المعالجة" });
 });
 
 router.get("/translate/status/:jobId", (req, res) => {
-  const { jobId } = req.params;
-  if (!jobId || typeof jobId !== "string") {
-    res.status(400).json({ error: "validation_error", message: "jobId غير صالح" });
+  const parsed = GetJobStatusParams.safeParse(req.params);
+  if (!parsed.success) {
+    res.status(400).json({ error: "validation_error", message: parsed.error.message });
     return;
   }
 
-  const job = getJob(jobId);
+  const job = getJob(parsed.data.jobId);
   if (!job) {
     res.status(404).json({ error: "not_found", message: "المهمة غير موجودة" });
     return;
@@ -94,19 +81,17 @@ router.get("/translate/status/:jobId", (req, res) => {
     startTime: job.startTime,
     suggestedRate: job.suggestedRate ?? null,
     audioDurationSec: job.audioDurationSec ?? null,
-    sentences: job.sentences ?? null,
-    currentSentenceIdx: job.currentSentenceIdx ?? null,
   });
 });
 
 router.get("/translate/audio/:jobId", (req, res) => {
-  const { jobId } = req.params;
-  if (!jobId) {
-    res.status(400).json({ error: "validation_error", message: "jobId مطلوب" });
+  const parsed = GetAudioParams.safeParse(req.params);
+  if (!parsed.success) {
+    res.status(400).json({ error: "validation_error", message: parsed.error.message });
     return;
   }
 
-  const audioPath = getAudioPath(jobId);
+  const audioPath = getAudioPath(parsed.data.jobId);
   if (!audioPath || !existsSync(audioPath)) {
     res.status(404).json({ error: "not_found", message: "الصوت غير متوفر" });
     return;

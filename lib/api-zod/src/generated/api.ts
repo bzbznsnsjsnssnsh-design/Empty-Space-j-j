@@ -23,6 +23,10 @@ export const ProcessVideoBody = zod.object({
   videoUrl: zod.string().describe("YouTube video URL"),
   startTime: zod.number().describe("Start time in seconds"),
   voice: zod.string().describe("Edge TTS voice name"),
+  speed: zod
+    .number()
+    .optional()
+    .describe("Speech speed multiplier (auto-calculated if omitted)"),
   translationEngine: zod
     .enum(["openai", "google", "pollinations"])
     .optional()
@@ -56,7 +60,6 @@ export const GetJobStatusResponse = zod.object({
   error: zod.string().nullish(),
   startTime: zod.number().nullish(),
   suggestedRate: zod.number().nullish(),
-  audioDurationSec: zod.number().nullish(),
 });
 
 /**

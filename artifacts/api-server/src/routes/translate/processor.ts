@@ -1,13 +1,13 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { mkdtemp, unlink, readFile, writeFile } from "fs/promises";
+import { mkdtemp, unlink, readFile } from "fs/promises";
 import { tmpdir, homedir } from "os";
 import { join } from "path";
 import { existsSync } from "fs";
 import { readdirSync } from "fs";
 import { createReadStream } from "fs";
 import { logger } from "../../lib/logger.js";
-import { updateJob, type Sentence } from "./jobs.js";
+import { updateJob } from "./jobs.js";
 import { synthesizeEdgeTTS, EDGE_TTS_VOICES } from "./edge-tts.js";
 import { hasCookies, getCookiesPath } from "./cookies.js";
 import OpenAI from "openai";
@@ -43,9 +43,8 @@ if (ytDlpBinDir && !process.env.PATH?.includes(ytDlpBinDir)) {
 }
 
 const SEGMENT_DURATION = 60;
-const MIN_ATEMPO = 0.8;
-const MAX_ATEMPO = 2.0;
-const MAX_SENTENCES = 60;
+const MIN_AUTO_RATE = 1.0;
+const MAX_AUTO_RATE = 2.0;
 
 function isOpenAIConfigured(): boolean {
   const key = process.env.AI_INTEGRATIONS_OPENAI_API_KEY || "";
@@ -73,6 +72,7 @@ interface ProcessOptions {
   startTime: number;
   voice: string;
   translationEngine?: TranslationEngine;
+  forceAudioExtraction?: boolean;
 }
 
 function cleanYouTubeUrl(url: string): string {
@@ -90,6 +90,101 @@ function cleanYouTubeUrl(url: string): string {
   }
 }
 
+function parseVTTTime(ts: string): number {
+  const clean = ts.trim().replace(/[^\d:.]/g, "");
+  const parts = clean.split(":");
+  if (parts.length === 2) return parseInt(parts[0]) * 60 + parseFloat(parts[1]);
+  if (parts.length === 3) return parseInt(parts[0]) * 3600 + parseInt(parts[1]) * 60 + parseFloat(parts[2]);
+  return 0;
+}
+
+function parseVTTForTimeRange(content: string, start: number, end: number): string {
+  const seen = new Set<string>();
+  const texts: string[] = [];
+  const lines = content.split("\n");
+  let inRange = false;
+  for (const line of lines) {
+    const tsMatch = line.match(/(\d{1,2}:\d{2}[:.]\d{2,3})\s+-->\s+(\d{1,2}:\d{2}[:.]\d{2,3})/);
+    if (tsMatch) {
+      const blockStart = parseVTTTime(tsMatch[1].replace(",", "."));
+      const blockEnd   = parseVTTTime(tsMatch[2].replace(",", "."));
+      inRange = blockStart < end && blockEnd > start;
+      continue;
+    }
+    if (inRange) {
+      const trimmed = line.trim();
+      if (
+        trimmed &&
+        !trimmed.startsWith("WEBVTT") &&
+        !trimmed.startsWith("NOTE") &&
+        !trimmed.startsWith("Kind:") &&
+        !trimmed.startsWith("Language:") &&
+        !/^\d+$/.test(trimmed)
+      ) {
+        const clean = trimmed
+          .replace(/<\d{2}:\d{2}:\d{2}\.\d+>/g, "")
+          .replace(/<\/?c>/g, "")
+          .replace(/<[^>]+>/g, "")
+          .trim();
+        if (clean && clean !== "[Music]" && clean !== "[Applause]" && !seen.has(clean)) {
+          seen.add(clean);
+          texts.push(clean);
+        }
+      }
+    }
+  }
+  return texts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function getYouTubeCaptions(
+  videoUrl: string,
+  startTime: number,
+  cookiesArgs: string[]
+): Promise<string | null> {
+  const tmpDir = await mkdtemp(join(tmpdir(), "vt-caps-"));
+  const outputTemplate = join(tmpDir, "caps");
+  try {
+    await execFileAsync("yt-dlp", [
+      "--write-subs",
+      "--write-auto-subs",
+      "--sub-lang", "en,en-US,en-GB",
+      "--sub-format", "vtt",
+      "--skip-download",
+      "--no-playlist",
+      "--no-check-certificates",
+      "-o", outputTemplate,
+      ...cookiesArgs,
+      videoUrl,
+    ], { timeout: 90_000 });
+
+    let vttContent = "";
+    try {
+      const files = readdirSync(tmpDir);
+      const vttFile = files.find(f => f.endsWith(".vtt"));
+      if (vttFile) {
+        vttContent = await readFile(join(tmpDir, vttFile), "utf8");
+        logger.info({ vttFile, chars: vttContent.length }, "VTT file downloaded");
+      }
+    } catch { /* ignore */ }
+
+    if (vttContent) {
+      const text = parseVTTForTimeRange(vttContent, startTime, startTime + SEGMENT_DURATION);
+      if (text.trim().length > 5) {
+        logger.info({ chars: text.length }, "Got YouTube captions");
+        return text.trim();
+      }
+    }
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Caption extraction failed");
+  } finally {
+    try {
+      const files = readdirSync(tmpDir);
+      for (const f of files) await unlink(join(tmpDir, f)).catch(() => {});
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
 function toHHMMSS(sec: number): string {
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -103,7 +198,7 @@ async function downloadAudioSegment(
   outputPath: string,
   cookiesArgs: string[]
 ): Promise<void> {
-  const endTime = startTime + SEGMENT_DURATION + 2;
+  const endTime = startTime + SEGMENT_DURATION + 2; // +2s buffer
   const sectionArg = `*${toHHMMSS(startTime)}-${toHHMMSS(endTime)}`;
   const tmpOut = outputPath.replace(/\.mp3$/, "_seg.%(ext)s");
   const tmpMp3 = outputPath.replace(/\.mp3$/, "_seg.mp3");
@@ -111,6 +206,7 @@ async function downloadAudioSegment(
   let lastErr: Error | null = null;
   let downloaded = false;
 
+  // Try with --download-sections first (fast, only downloads the needed segment)
   for (const clientArgs of [
     ["--extractor-args", "youtube:player_client=mweb,android"],
     ["--extractor-args", "youtube:player_client=tv,ios"],
@@ -138,6 +234,7 @@ async function downloadAudioSegment(
     }
   }
 
+  // Fallback: download full audio then trim with ffmpeg
   if (!downloaded) {
     logger.info("Falling back to full download + ffmpeg trim");
     const tmpFull = outputPath.replace(/\.mp3$/, "_full.%(ext)s");
@@ -177,6 +274,7 @@ async function downloadAudioSegment(
       throw new Error(`فشل تنزيل الصوت: ${msg.slice(0, 200)}`);
     }
 
+    // Trim with ffmpeg
     await execFileAsync("ffmpeg", [
       "-ss", String(startTime),
       "-t", String(SEGMENT_DURATION),
@@ -186,10 +284,11 @@ async function downloadAudioSegment(
       outputPath,
     ], { timeout: 60_000 });
 
-    try { await unlink(tmpFullMp3); } catch { }
+    try { await unlink(tmpFullMp3); } catch { /* ignore */ }
     return;
   }
 
+  // Re-encode the section-downloaded file to standard mono 16khz mp3
   await execFileAsync("ffmpeg", [
     "-i", tmpMp3,
     "-ar", "16000", "-ac", "1",
@@ -197,10 +296,10 @@ async function downloadAudioSegment(
     outputPath,
   ], { timeout: 60_000 });
 
-  try { await unlink(tmpMp3); } catch { }
+  try { await unlink(tmpMp3); } catch { /* ignore */ }
 }
 
-// ─── Audio duration ───────────────────────────────────────────────────────────
+// ─── Measure audio duration using ffprobe ────────────────────────────────────
 
 async function getAudioDuration(audioPath: string): Promise<number> {
   try {
@@ -218,96 +317,25 @@ async function getAudioDuration(audioPath: string): Promise<number> {
   }
 }
 
-// ─── Silence generation ───────────────────────────────────────────────────────
+// ─── Calculate suggested playback rate for A/V sync ─────────────────────────
 
-async function makeSilence(duration: number, outputPath: string): Promise<void> {
-  if (duration <= 0) return;
-  await execFileAsync("ffmpeg", [
-    "-f", "lavfi",
-    "-i", "anullsrc=r=22050:cl=mono",
-    "-t", String(Math.max(0.01, duration)),
-    "-q:a", "9",
-    "-acodec", "libmp3lame",
-    "-y", outputPath,
-  ], { timeout: 15_000 });
+function calcSuggestedRate(audioDurationSec: number, segmentDuration = SEGMENT_DURATION): number {
+  if (audioDurationSec <= 0) return 1.0;
+  const rate = audioDurationSec / segmentDuration;
+  return Math.min(MAX_AUTO_RATE, Math.max(MIN_AUTO_RATE, Math.round(rate * 10) / 10));
 }
 
-// ─── Audio concatenation ──────────────────────────────────────────────────────
-
-async function concatAudios(parts: string[], outputPath: string): Promise<void> {
-  if (parts.length === 0) {
-    await makeSilence(SEGMENT_DURATION, outputPath);
-    return;
-  }
-  if (parts.length === 1) {
-    await execFileAsync("ffmpeg", ["-i", parts[0], "-y", outputPath], { timeout: 30_000 });
-    return;
-  }
-  const listFile = outputPath.replace(/\.mp3$/, "_list.txt");
-  const fileContent = parts.map(p => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
-  await writeFile(listFile, fileContent, "utf-8");
-  await execFileAsync("ffmpeg", [
-    "-f", "concat",
-    "-safe", "0",
-    "-i", listFile,
-    "-c", "copy",
-    "-y", outputPath,
-  ], { timeout: 60_000 });
-  await unlink(listFile).catch(() => {});
-}
-
-// ─── Per-sentence atempo adjustment ──────────────────────────────────────────
-
-async function adjustSentenceAudio(
-  inputPath: string,
-  originalDuration: number,
-  outputPath: string
-): Promise<number> {
-  const ttsDuration = await getAudioDuration(inputPath);
-  if (ttsDuration <= 0 || originalDuration <= 0) {
-    await execFileAsync("ffmpeg", ["-i", inputPath, "-y", outputPath], { timeout: 30_000 });
-    return 1.0;
-  }
-
-  // atempo = ttsDuration / originalDuration → speeds up or slows down to match original timing
-  const rawAtempo = ttsDuration / originalDuration;
-  const atempo = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
-
-  if (Math.abs(atempo - 1.0) < 0.05) {
-    // No significant adjustment needed
-    await execFileAsync("ffmpeg", ["-i", inputPath, "-y", outputPath], { timeout: 30_000 });
-    return atempo;
-  }
-
-  await execFileAsync("ffmpeg", [
-    "-i", inputPath,
-    "-filter:a", `atempo=${atempo.toFixed(4)}`,
-    "-y", outputPath,
-  ], { timeout: 30_000 });
-
-  return atempo;
-}
-
-// ─── Whisper local ────────────────────────────────────────────────────────────
+// ─── Local Whisper pipeline ───────────────────────────────────────────────────
 
 const whisperScriptPath = join(
   workspaceRoot, "artifacts", "api-server", "src", "whisper_local.py"
 );
 
 let localWhisperReady = false;
-// .pythonlibs is created by uv/pip in the workspace root when Python packages are installed
+
 const python3Bin = join(workspaceRoot, ".pythonlibs", "bin", "python3");
 
-interface WhisperSentence {
-  start: number;
-  end: number;
-  text: string;
-}
-
-async function transcribeLocalWhisper(
-  audioPath: string,
-  modelSize = "tiny"
-): Promise<WhisperSentence[]> {
+async function transcribeLocalWhisper(audioPath: string, modelSize = "tiny"): Promise<string> {
   const pyBin = existsSync(python3Bin) ? python3Bin : "python3";
 
   const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
@@ -329,47 +357,38 @@ async function transcribeLocalWhisper(
   if (stderr) logger.info({ stderr: stderr.slice(0, 800) }, "Whisper pipeline log");
 
   const text = stdout.trim();
-  if (!text) {
-    throw new Error("لم يُكتشف كلام في هذا المقطع — جرّب مقطعاً آخر");
+  if (!text || text === "[no speech detected]") {
+    throw new Error("لم يُكتشف كلام في هذا المقطع — جرّب مقطعاً آخر أو وضع 'ترجمات يوتيوب'");
   }
-
-  try {
-    const parsed = JSON.parse(text);
-    const sentences: WhisperSentence[] = parsed.sentences ?? [];
-    if (sentences.length === 0) {
-      throw new Error("لم يُكتشف كلام في هذا المقطع");
-    }
-    localWhisperReady = true;
-    return sentences;
-  } catch (e: any) {
-    if (e.message.includes("لم يُكتشف")) throw e;
-    throw new Error("خطأ في تحليل نتيجة Whisper");
-  }
+  localWhisperReady = true;
+  return text;
 }
 
-async function transcribeWithWhisperAPI(audioPath: string): Promise<WhisperSentence[]> {
+// ─── Cloud Whisper ────────────────────────────────────────────────────────────
+
+async function transcribeWithWhisperAPI(audioPath: string): Promise<string> {
   const stream = createReadStream(audioPath) as any;
   stream.path = audioPath;
   const response = await openai.audio.transcriptions.create({
     file: stream,
     model: "gpt-4o-mini-transcribe",
     language: "en",
-    response_format: "verbose_json",
-  } as any);
+  });
+  return response.text;
+}
 
-  const data = response as any;
-  if (data?.segments && Array.isArray(data.segments)) {
-    return data.segments.map((s: any) => ({
-      start: s.start ?? 0,
-      end: s.end ?? 0,
-      text: (s.text ?? "").trim(),
-    })).filter((s: WhisperSentence) => s.text.length > 0);
+async function transcribeAudio(audioPath: string, onProgress: (msg: string) => void): Promise<string> {
+  if (isOpenAIConfigured()) {
+    onProgress("🎙️ تحويل الصوت إلى نص (Whisper API)...");
+    return transcribeWithWhisperAPI(audioPath);
   }
-
-  // Fallback: treat entire response as one sentence
-  const text = (data.text ?? "").trim();
-  if (!text) throw new Error("لم يُكتشف كلام في هذا المقطع");
-  return [{ start: 0, end: SEGMENT_DURATION, text }];
+  const firstRun = !localWhisperReady;
+  onProgress(
+    firstRun
+      ? "🎙️ تحميل نموذج Whisper محلي (مرة واحدة فقط)..."
+      : "🎙️ تحويل الصوت إلى نص (VAD → Whisper → تنظيف)..."
+  );
+  return transcribeLocalWhisper(audioPath, "tiny");
 }
 
 // ─── Translation engines ──────────────────────────────────────────────────────
@@ -417,28 +436,7 @@ async function translateWithOpenAI(text: string): Promise<string> {
   return response.choices[0]?.message?.content?.trim() ?? text;
 }
 
-async function translateText(
-  text: string,
-  engine: TranslationEngine,
-  openAIConfigured: boolean
-): Promise<string> {
-  switch (engine) {
-    case "google":
-      return translateWithGoogle(text);
-    case "pollinations":
-      try {
-        return await translateWithPollinations(text);
-      } catch {
-        return translateWithGoogle(text);
-      }
-    case "openai":
-    default:
-      if (openAIConfigured) return translateWithOpenAI(text);
-      return translateWithGoogle(text);
-  }
-}
-
-// ─── Main per-sentence pipeline ───────────────────────────────────────────────
+// ─── Main segment processor ───────────────────────────────────────────────────
 
 export async function processVideoSegment(options: ProcessOptions): Promise<void> {
   const {
@@ -447,10 +445,11 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
     startTime,
     voice,
     translationEngine = "google",
+    forceAudioExtraction = false,
   } = options;
 
   let audioInputPath = "";
-  const tmpFiles: string[] = [];
+  let audioOutputPath = "";
 
   try {
     const cookiesAvailable = await hasCookies();
@@ -458,167 +457,106 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
     const safeUrl = cleanYouTubeUrl(videoUrl);
     const openAIConfigured = isOpenAIConfigured();
 
+    const tmpDir = await mkdtemp(join(tmpdir(), "vt-"));
+    audioInputPath = join(tmpDir, `${jobId}-input.mp3`);
+    audioOutputPath = join(tmpDir, `${jobId}-output.mp3`);
+
     const engineLabel =
       translationEngine === "google"       ? "Google Translate" :
       translationEngine === "pollinations" ? "Pollinations AI"  : "OpenAI GPT";
 
-    logger.info({ jobId, startTime, translationEngine, openAIConfigured }, "Starting per-sentence processing");
+    logger.info({ jobId, startTime, translationEngine, openAIConfigured, forceAudioExtraction }, "Starting video processing");
 
-    const tmpDir = await mkdtemp(join(tmpdir(), "vt-"));
+    let transcript = "";
 
-    audioInputPath = join(tmpDir, `${jobId}-input.mp3`);
-    const audioOutputPath = join(tmpDir, `${jobId}-output.mp3`);
-    tmpFiles.push(audioInputPath, audioOutputPath);
+    // ── Step 1: استخراج النص ──────────────────────────────────────────────────
 
-    // ── Step 1: تنزيل الصوت ──────────────────────────────────────────────────
+    if (forceAudioExtraction) {
+      updateJob(jobId, { status: "processing", progress: "⬇️ تنزيل الصوت من الفيديو..." });
+      await downloadAudioSegment(safeUrl, startTime, audioInputPath, cookiesArgs);
+      if (!existsSync(audioInputPath)) throw new Error("فشل تنزيل الصوت");
 
-    updateJob(jobId, { status: "processing", progress: "⬇️ تنزيل الصوت من الفيديو..." });
-    await downloadAudioSegment(safeUrl, startTime, audioInputPath, cookiesArgs);
-    if (!existsSync(audioInputPath)) throw new Error("فشل تنزيل الصوت");
+      transcript = await transcribeAudio(audioInputPath, (msg) => {
+        updateJob(jobId, { progress: msg });
+      });
 
-    // ── Step 2: تحويل الصوت إلى جمل بتوقيتات ────────────────────────────────
-
-    const firstRun = !localWhisperReady;
-    updateJob(jobId, {
-      progress: firstRun
-        ? "🎙️ تحميل نموذج Whisper (مرة واحدة فقط)..."
-        : "🎙️ تحويل الصوت إلى جمل (VAD → Whisper)..."
-    });
-
-    let rawSentences: WhisperSentence[];
-    if (openAIConfigured) {
-      rawSentences = await transcribeWithWhisperAPI(audioInputPath);
     } else {
-      rawSentences = await transcribeLocalWhisper(audioInputPath, "tiny");
+      updateJob(jobId, { status: "processing", progress: "⬇️ استخراج الترجمات التلقائية من يوتيوب..." });
+      transcript = await getYouTubeCaptions(safeUrl, startTime, cookiesArgs) ?? "";
+
+      if (!transcript) {
+        logger.info({ jobId }, "No captions found, falling back to advanced Whisper pipeline");
+        updateJob(jobId, { progress: "⬇️ لا توجد ترجمات، جاري تنزيل الصوت وتحليله..." });
+        await downloadAudioSegment(safeUrl, startTime, audioInputPath, cookiesArgs);
+        if (!existsSync(audioInputPath)) throw new Error("فشل تنزيل الصوت");
+
+        transcript = await transcribeAudio(audioInputPath, (msg) => {
+          updateJob(jobId, { progress: msg });
+        });
+      }
     }
 
-    // Limit to MAX_SENTENCES
-    const sentences = rawSentences.slice(0, MAX_SENTENCES);
-
-    if (sentences.length === 0) {
-      throw new Error("لم يتم اكتشاف جمل في هذا المقطع");
+    if (!transcript || transcript.trim().length < 3) {
+      throw new Error("لم يتم اكتشاف كلام في هذا المقطع");
     }
 
-    logger.info({ jobId, sentenceCount: sentences.length }, "Got sentences from Whisper");
+    // ── Step 2: الترجمة ───────────────────────────────────────────────────────
 
-    // ── Step 3: معالجة كل جملة (ترجمة + TTS + ضبط السرعة) ──────────────────
+    updateJob(jobId, { transcript, progress: `🌍 ترجمة النص إلى العربية (${engineLabel})...` });
+    logger.info({ jobId, transcript: transcript.slice(0, 100) }, "Translating");
 
-    const processedSentences: Sentence[] = [];
-    const audioParts: string[] = [];
-    let cursor = 0; // current position in segment (seconds)
-
-    for (let i = 0; i < sentences.length; i++) {
-      const s = sentences[i];
-      const sentenceStart = s.start; // relative to segment
-      const sentenceEnd = s.end;
-      const originalDuration = Math.max(0.1, sentenceEnd - sentenceStart);
-
-      updateJob(jobId, {
-        progress: `⚡ معالجة الجملة ${i + 1}/${sentences.length}: "${s.text.slice(0, 40)}..."`,
-        currentSentenceIdx: i,
-      });
-
-      // ── ترجمة الجملة ────────────────────────────────────────────────────────
-
-      let arabic = "";
-      try {
-        arabic = await translateText(s.text, translationEngine, openAIConfigured);
-      } catch (err: any) {
-        arabic = s.text; // fallback to original if translation fails
-        logger.warn({ err: err?.message, sentence: i }, "Translation failed, using original");
-      }
-
-      // ── توليد الصوت العربي ──────────────────────────────────────────────────
-
-      const ttsPath = join(tmpDir, `s${i}_tts.mp3`);
-      const adjPath = join(tmpDir, `s${i}_adj.mp3`);
-      tmpFiles.push(ttsPath, adjPath);
-
-      let atempo = 1.0;
-      try {
-        await synthesizeEdgeTTS(arabic, voice, 1.0, ttsPath);
-
-        // ── ضبط السرعة بـ ffmpeg atempo ─────────────────────────────────────
-
-        atempo = await adjustSentenceAudio(ttsPath, originalDuration, adjPath);
-
-        logger.info({
-          jobId,
-          sentence: i,
-          originalDuration: originalDuration.toFixed(2),
-          atempo: atempo.toFixed(3),
-        }, "Sentence processed");
-
-      } catch (err: any) {
-        logger.warn({ err: err?.message, sentence: i }, "TTS/adjust failed, using silence");
-        await makeSilence(originalDuration, adjPath);
-      }
-
-      // ── إضافة الصمت قبل الجملة إذا لزم ─────────────────────────────────────
-
-      if (sentenceStart > cursor + 0.05) {
-        const silDur = sentenceStart - cursor;
-        const silPath = join(tmpDir, `sil_${i}_before.mp3`);
-        tmpFiles.push(silPath);
+    let translation = "";
+    switch (translationEngine) {
+      case "google":
+        translation = await translateWithGoogle(transcript);
+        break;
+      case "pollinations":
         try {
-          await makeSilence(silDur, silPath);
-          audioParts.push(silPath);
-        } catch { /* ignore */ }
-      }
-
-      audioParts.push(adjPath);
-      cursor = sentenceEnd;
-
-      // ── تحديث قائمة الجمل المعالجة (تقدمية فورية) ───────────────────────────
-
-      processedSentences.push({
-        start: startTime + sentenceStart,
-        end: startTime + sentenceEnd,
-        text: s.text,
-        arabic,
-      });
-
-      updateJob(jobId, { sentences: [...processedSentences] });
+          translation = await translateWithPollinations(transcript);
+        } catch {
+          logger.info({ jobId }, "Pollinations failed, falling back to Google");
+          translation = await translateWithGoogle(transcript);
+        }
+        break;
+      case "openai":
+      default:
+        if (openAIConfigured) {
+          translation = await translateWithOpenAI(transcript);
+        } else {
+          translation = await translateWithGoogle(transcript);
+        }
+        break;
     }
 
-    // ── الصمت النهائي لإكمال الـ 60 ثانية ────────────────────────────────────
+    if (!translation.trim()) throw new Error("فشلت الترجمة: نتيجة فارغة");
 
-    const totalSegDur = SEGMENT_DURATION;
-    if (cursor < totalSegDur - 0.1) {
-      const silPath = join(tmpDir, "sil_end.mp3");
-      tmpFiles.push(silPath);
-      try {
-        await makeSilence(totalSegDur - cursor, silPath);
-        audioParts.push(silPath);
-      } catch { /* ignore */ }
-    }
+    // ── Step 3: توليد الصوت العربي ────────────────────────────────────────────
 
-    // ── Step 4: دمج جميع أجزاء الصوت ────────────────────────────────────────
+    updateJob(jobId, { translation, progress: "🔊 توليد الصوت العربي (Edge TTS)..." });
+    logger.info({ jobId }, "Generating Arabic TTS");
 
-    updateJob(jobId, { progress: "🔊 تجميع الصوت النهائي..." });
+    await synthesizeEdgeTTS(translation, voice, 1.0, audioOutputPath);
 
-    await concatAudios(audioParts, audioOutputPath);
+    if (!existsSync(audioOutputPath)) throw new Error("فشل توليد الصوت");
 
-    if (!existsSync(audioOutputPath)) {
-      throw new Error("فشل تجميع الصوت");
-    }
+    // ── Step 4: حساب سرعة التشغيل التلقائية ─────────────────────────────────
 
     const audioDurationSec = await getAudioDuration(audioOutputPath);
+    const suggestedRate = calcSuggestedRate(audioDurationSec, SEGMENT_DURATION);
+
+    logger.info(
+      { jobId, audioDurationSec, segmentDuration: SEGMENT_DURATION, suggestedRate },
+      "Auto-speed calculated"
+    );
 
     audioJobMap.set(jobId, audioOutputPath);
-
     updateJob(jobId, {
       status: "completed",
-      progress: `✅ اكتمل! ${sentences.length} جملة مترجمة ومزامنة`,
-      suggestedRate: 1.0,
+      progress: "✅ اكتمل! جاهز للتشغيل",
+      suggestedRate,
       audioDurationSec,
-      sentences: processedSentences,
-      currentSentenceIdx: null,
-      transcript: sentences.map(s => s.text).join(" "),
-      translation: processedSentences.map(s => s.arabic).join(" "),
     });
-
-    logger.info({ jobId, sentenceCount: sentences.length, audioDurationSec }, "Processing complete");
+    logger.info({ jobId }, "Processing complete");
 
   } catch (err: any) {
     const msg = err?.message || "خطأ غير معروف";
@@ -629,15 +567,8 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
       error: msg,
     });
   } finally {
-    // Clean up input only; output is kept for streaming
     try {
       if (audioInputPath && existsSync(audioInputPath)) await unlink(audioInputPath);
-    } catch { }
-    // Clean up temp TTS/adj files
-    for (const f of tmpFiles) {
-      if (f !== audioInputPath && f.endsWith(".mp3") && !f.endsWith("-output.mp3")) {
-        await unlink(f).catch(() => {});
-      }
-    }
+    } catch { /* ignore */ }
   }
 }
