@@ -71,6 +71,57 @@ function getSegStart(videoTime: number, step: number): number {
   return Math.floor(videoTime / step) * step;
 }
 
+/**
+ * Map video time (relative to segment start) → correct audio position.
+ *
+ * seekSnap = true  → snap to the beginning of the containing sentence
+ *                    (used on seek/jump so playback always starts cleanly)
+ * seekSnap = false → interpolate within the sentence
+ *                    (used for drift correction during normal playback)
+ */
+function getAudioOffsetForVideoTime(
+  sentences: StoredSentence[] | null | undefined,
+  videoTimeRelToSeg: number,
+  seekSnap: boolean,
+): number {
+  if (!sentences || sentences.length === 0) return Math.max(0, videoTimeRelToSeg);
+
+  // Find the sentence that contains this video time
+  const idx = sentences.findIndex(
+    s => videoTimeRelToSeg >= s.videoStart && videoTimeRelToSeg < s.videoEnd
+  );
+
+  if (idx >= 0) {
+    const s = sentences[idx];
+    if (seekSnap) {
+      // Jump to sentence start for clean reading
+      return s.audioStart;
+    }
+    // Interpolate within the sentence
+    const videoDur = s.videoEnd - s.videoStart;
+    const audioDur = s.audioEnd - s.audioStart;
+    if (videoDur > 0 && audioDur > 0) {
+      const progress = (videoTimeRelToSeg - s.videoStart) / videoDur;
+      return s.audioStart + progress * audioDur;
+    }
+    return s.audioStart;
+  }
+
+  // Before all sentences → start of first sentence
+  if (videoTimeRelToSeg < sentences[0].videoStart) return sentences[0].audioStart;
+
+  // In a gap or after last sentence → end of the last sentence before this time
+  for (let i = sentences.length - 1; i >= 0; i--) {
+    if (sentences[i].videoStart <= videoTimeRelToSeg) {
+      // If seeking: snap to start of the next sentence (if it exists) for clean read
+      if (seekSnap && i + 1 < sentences.length) return sentences[i + 1].audioStart;
+      return sentences[i].audioEnd;
+    }
+  }
+
+  return sentences[0].audioStart;
+}
+
 // ─── API calls ────────────────────────────────────────────────────────────────
 async function postProcess(
   videoUrl: string, startTime: number, voice: string,
@@ -286,18 +337,23 @@ export default function Home() {
   }, [url, selectedVoice, selectedEngine, pollJob, syncJobs]);
 
   // ── Load & play audio for a segment ──────────────────────────────────────
-  const loadAudioForSeg = useCallback((seg: number, job: SegJob, videoTime: number) => {
+  const loadAudioForSeg = useCallback((
+    seg: number, job: SegJob, videoTime: number, seekSnap = false
+  ) => {
     if (!audioRef.current || !job.audioUrl) return;
     const audio = audioRef.current;
-    const offsetInSeg = Math.max(0, videoTime - seg);
+    const relTime = Math.max(0, videoTime - seg);
     playingSegRef.current = seg;
 
     const rate = getEffectiveRate(job);
 
+    // Use sentence-aware offset: snap to sentence start on seek, interpolate otherwise
+    const audioOffset = getAudioOffsetForVideoTime(job.sentences, relTime, seekSnap);
+
     const onReady = () => {
       audio.playbackRate = rate;
-      if (offsetInSeg > 0.1)
-        audio.currentTime = Math.min(offsetInSeg, (audio.duration || 999) - 0.1);
+      if (audioOffset > 0.05)
+        audio.currentTime = Math.min(audioOffset, (audio.duration || 999) - 0.1);
       audio.play().catch(() => {});
     };
     audio.addEventListener('canplay', onReady, { once: true });
@@ -311,16 +367,18 @@ export default function Home() {
     const seg   = playingSegRef.current;
     if (!audio || seg < 0 || !audio.src) return;
 
-    const job  = jobsRef.current.get(seg);
-    const rate = getEffectiveRate(job);
+    const job = jobsRef.current.get(seg);
 
-    const expectedAudioTime = (videoTime - seg) / rate;
+    // Use sentence-aware interpolation for expected audio position
+    const relTime          = Math.max(0, videoTime - seg);
+    const expectedAudioTime = getAudioOffsetForVideoTime(job?.sentences, relTime, false);
+
     if (expectedAudioTime < 0 || expectedAudioTime > (audio.duration || 999)) return;
 
     const drift = Math.abs(audio.currentTime - expectedAudioTime);
     if (drift > SYNC_THRESHOLD) {
       audio.currentTime = expectedAudioTime;
-      // Only show badge if not already showing (debounce)
+      // Only show badge once (debounce)
       if (!isDriftingRef.current) {
         isDriftingRef.current = true;
         setSyncStatus('drifted');
@@ -332,7 +390,7 @@ export default function Home() {
         }, 1200);
       }
     }
-  }, [getEffectiveRate]);
+  }, []);
 
   // ── YouTube event handlers ─────────────────────────────────────────────────
   const handleYtReady = (e: any) => {
@@ -387,12 +445,14 @@ export default function Home() {
           const audio = audioRef.current;
           if (audio) {
             if (playingSegRef.current === newSeg) {
-              const rate   = getEffectiveRate(job);
-              const offset = Math.max(0, (videoTime - newSeg) / rate);
-              audio.currentTime = Math.min(offset, (audio.duration || 999) - 0.1);
+              // Already on this segment — seek within it, snapping to sentence start
+              const relTime  = Math.max(0, videoTime - newSeg);
+              const snapOffset = getAudioOffsetForVideoTime(job.sentences, relTime, true);
+              audio.currentTime = Math.min(snapOffset, (audio.duration || 999) - 0.1);
               audio.play().catch(() => {});
             } else {
-              loadAudioForSeg(newSeg, job, videoTime);
+              // Different segment — load with sentence snap
+              loadAudioForSeg(newSeg, job, videoTime, true);
             }
           }
         } else {
