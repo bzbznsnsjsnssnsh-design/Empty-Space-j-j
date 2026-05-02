@@ -1,31 +1,28 @@
 #!/usr/bin/env python3
 """
 Advanced audio transcription pipeline:
-  Audio Input
-  -> VAD (صافي الصوت / إزالة الصمت)
-  -> faster-whisper (تفريغ النص + توقيت كلمة بكلمة)
-  -> Alignment (توقيت دقيق من خلال word_timestamps)
-  -> Post-processing (تنظيف وتحسين النص)
-  -> Output (نص نظيف على stdout)
+  Audio Input -> VAD -> faster-whisper -> Post-processing -> Output
 
-Usage: python3 whisper_local.py <audio_file> [model_size]
+Usage:
+  python3 whisper_local.py <audio_file> [model_size]          # plain text output
+  python3 whisper_local.py <audio_file> [model_size] --json   # JSON [{start,end,text}]
+
 Exit codes: 0=ok, 2=no speech
 """
 import sys
 import os
 import re
+import json
 import warnings
 warnings.filterwarnings("ignore")
 
 
 FILLER_WORDS = {
-    "uh", "um", "hmm", "hm", "ugh", "uhh", "umm", "ah", "ahh",
-    "er", "err",
+    "uh", "um", "hmm", "hm", "ugh", "uhh", "umm", "ah", "ahh", "er", "err",
 }
 
 
 def post_process(text: str) -> str:
-    """Clean and improve transcribed text."""
     words = text.split()
     cleaned = []
     for w in words:
@@ -39,7 +36,7 @@ def post_process(text: str) -> str:
     return result.strip()
 
 
-def transcribe(audio_path: str, model_size: str = "tiny") -> str:
+def transcribe(audio_path: str, model_size: str = "tiny", return_json: bool = False):
     from faster_whisper import WhisperModel
 
     file_size = os.path.getsize(audio_path)
@@ -73,6 +70,7 @@ def transcribe(audio_path: str, model_size: str = "tiny") -> str:
         file=sys.stderr,
     )
 
+    sentences = []
     all_texts = []
     total_words = 0
 
@@ -91,33 +89,57 @@ def transcribe(audio_path: str, model_size: str = "tiny") -> str:
             f"[pipeline] [{seg.start:.1f}-{seg.end:.1f}] words={word_count} | {cleaned[:60]}",
             file=sys.stderr,
         )
+
+        sentences.append({
+            "start": round(seg.start, 3),
+            "end": round(seg.end, 3),
+            "text": cleaned,
+        })
         all_texts.append(cleaned)
+
+    print(
+        f"[pipeline] done segs={len(sentences)} words={total_words}",
+        file=sys.stderr,
+    )
+
+    if return_json:
+        return sentences
 
     result = " ".join(all_texts)
     result = re.sub(r"\s+", " ", result).strip()
-
-    print(
-        f"[pipeline] done segs={len(all_texts)} words={total_words} chars={len(result)}",
-        file=sys.stderr,
-    )
     return result
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: whisper_local.py <audio_file> [model_size]", file=sys.stderr)
+        print("Usage: whisper_local.py <audio_file> [model_size] [--json]", file=sys.stderr)
         sys.exit(1)
 
     audio_file = sys.argv[1]
-    model_size = sys.argv[2] if len(sys.argv) > 2 else "tiny"
+    model_size = "tiny"
+    use_json = False
+
+    for arg in sys.argv[2:]:
+        if arg == "--json":
+            use_json = True
+        elif not arg.startswith("-"):
+            model_size = arg
 
     if not os.path.exists(audio_file):
         print(f"File not found: {audio_file}", file=sys.stderr)
         sys.exit(1)
 
-    result = transcribe(audio_file, model_size)
-    if result:
-        print(result, end="")
+    result = transcribe(audio_file, model_size, return_json=use_json)
+
+    if use_json:
+        if result:
+            print(json.dumps(result, ensure_ascii=False), end="")
+        else:
+            print("[]", end="")
+            sys.exit(2)
     else:
-        print("[no speech detected]", end="")
-        sys.exit(2)
+        if result:
+            print(result, end="")
+        else:
+            print("[no speech detected]", end="")
+            sys.exit(2)

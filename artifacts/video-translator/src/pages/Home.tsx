@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import YouTube from 'react-youtube';
 import {
   Play, Square, Youtube, Volume2, Loader2, CheckCircle2,
-  Cookie, ChevronDown, ChevronUp, Trash2, Globe, Gauge, Mic, Layers, Zap
+  Cookie, ChevronDown, ChevronUp, Trash2, Globe, Gauge, Zap, Layers, BookOpen,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -25,15 +25,10 @@ import {
 const SEGMENT_DURATION = 60;
 const POLL_MS          = 600;
 const MAX_RETRIES      = 2;
-const SYNC_THRESHOLD   = 0.4;
-const SEEK_JUMP_THRESH = 1.2;
-// Pre-fetch next segment this many seconds before boundary
+const SYNC_THRESHOLD   = 0.45;
+const SEEK_JUMP_THRESH = 1.5;
 const PREFETCH_BEFORE  = 20;
 
-// Buffer system matching user specification:
-//   Buffer A: 0–60s
-//   Buffer B: 59–119s  (step=59, overlap=1s)
-//   Buffer C: 118–178s (step=59, overlap=1s)
 const BUFFER_SYSTEMS = [
   { id: 'ABC', label: 'A / B / C', step: 59, overlap: 1,  desc: 'Buffer A: 0-60s | Buffer B: 59-119s | Buffer C: 118-178s' },
   { id: '2',   label: 'نظام 2',    step: 57, overlap: 3,  desc: '0-60 / 57-117 / 114-174' },
@@ -42,8 +37,15 @@ const BUFFER_SYSTEMS = [
 ] as const;
 
 type TranslationEngine = 'openai' | 'google' | 'pollinations';
-type TranscriptionMode = 'captions' | 'whisper_local';
 type BufferSystemId    = typeof BUFFER_SYSTEMS[number]['id'];
+
+interface StoredSentence {
+  videoStart: number;
+  videoEnd:   number;
+  arabicText: string;
+  audioStart: number;
+  audioEnd:   number;
+}
 
 interface SegJob {
   jobId:            string;
@@ -52,6 +54,7 @@ interface SegJob {
   progress:         string;
   suggestedRate:    number | null;
   audioDurationSec: number | null;
+  sentences:        StoredSentence[] | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -71,12 +74,12 @@ function getSegStart(videoTime: number, step: number): number {
 // ─── API calls ────────────────────────────────────────────────────────────────
 async function postProcess(
   videoUrl: string, startTime: number, voice: string,
-  translationEngine: TranslationEngine, forceAudioExtraction: boolean
+  translationEngine: TranslationEngine
 ): Promise<string> {
   const r = await fetch('/api/translate/process', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoUrl, startTime, voice, translationEngine, forceAudioExtraction }),
+    body: JSON.stringify({ videoUrl, startTime, voice, translationEngine, forceAudioExtraction: true }),
   });
   const d = await r.json();
   if (!r.ok) throw new Error(d.error || 'فشل الطلب');
@@ -93,6 +96,14 @@ async function fetchCookiesStatus(): Promise<boolean> {
     const r = await fetch('/api/translate/cookies/status');
     return (await r.json()).hasCookies === true;
   } catch { return false; }
+}
+
+async function fetchVideoInfo(videoUrl: string): Promise<string | null> {
+  try {
+    const r = await fetch(`/api/translate/info?url=${encodeURIComponent(videoUrl)}`);
+    const d = await r.json();
+    return d.title ?? null;
+  } catch { return null; }
 }
 
 async function postCookies(content: string): Promise<{ success: boolean; message: string }> {
@@ -116,17 +127,12 @@ const TRANSLATION_ENGINES: { value: TranslationEngine; label: string; descriptio
   { value: 'openai',       label: 'OpenAI GPT',       description: 'دقيق • يحتاج مفتاح',    free: false },
 ];
 
-const TRANSCRIPTION_MODES = [
-  { value: 'captions'      as TranscriptionMode, label: 'ترجمات يوتيوب', badge: '⚡', description: 'سريع (~25 ث)', forceAudio: false },
-  { value: 'whisper_local' as TranscriptionMode, label: 'Whisper محلي',  badge: '🎙️', description: 'VAD+دقيق•مجاني', forceAudio: true },
-];
-
 // ─── Component ────────────────────────────────────────────────────────────────
 export default function Home() {
   const { toast } = useToast();
   const { url, setUrl, videoId, isValid } = useYoutubeUrl();
 
-  // ── refs ─────────────────────────────────────────────────────────────────────
+  // ── refs ──────────────────────────────────────────────────────────────────
   const ytRef             = useRef<any>(null);
   const audioRef          = useRef<HTMLAudioElement>(null);
   const jobsRef           = useRef<Map<number, SegJob>>(new Map());
@@ -141,8 +147,13 @@ export default function Home() {
   const lastVideoTimeRef  = useRef<number>(-1);
   const playingSegRef     = useRef<number>(-1);
   const syncLoopRef       = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Debounce refs for sync badge — prevents repeated flicker
+  const driftTimerRef     = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekTimerRef      = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isDriftingRef     = useRef(false);
+  const isSeekingRef      = useRef(false);
 
-  // ── state ─────────────────────────────────────────────────────────────────────
+  // ── state ─────────────────────────────────────────────────────────────────
   const [jobs,               setJobs]               = useState<Map<number, SegJob>>(new Map());
   const [activeSeg,          setActiveSeg]           = useState<number>(-1);
   const [processingProgress, setProcessingProgress]  = useState('');
@@ -151,19 +162,18 @@ export default function Home() {
   const [duration,           setDuration]            = useState(0);
   const [selectedVoice,      setSelectedVoice]       = useState('');
   const [selectedEngine,     setSelectedEngine]      = useState<TranslationEngine>('google');
-  const [transcriptionMode,  setTranscriptionMode]   = useState<TranscriptionMode>('whisper_local');
   const [bufferSystemId,     setBufferSystemId]      = useState<BufferSystemId>('ABC');
   const [hasStarted,         setHasStarted]          = useState(false);
   const [isWaitingForProcess,setIsWaitingForProcess] = useState(false);
   const [manualSpeed,        setManualSpeed]         = useState<number>(1.0);
   const [autoSpeed,          setAutoSpeed]           = useState<boolean>(true);
-  const [currentAutoRate,    setCurrentAutoRate]      = useState<number | null>(null);
   const [syncStatus,         setSyncStatus]          = useState<'synced' | 'drifted' | 'seeking'>('synced');
-
-  const [showCookies,   setShowCookies]   = useState(false);
-  const [cookieText,    setCookieText]    = useState('');
-  const [hasCookies,    setHasCookies]    = useState(false);
-  const [cookiesSaving, setCookiesSaving] = useState(false);
+  const [currentSentence,    setCurrentSentence]     = useState<string | null>(null);
+  const [videoTitle,         setVideoTitle]          = useState<string | null>(null);
+  const [showCookies,        setShowCookies]         = useState(false);
+  const [cookieText,         setCookieText]          = useState('');
+  const [hasCookies,         setHasCookies]          = useState(false);
+  const [cookiesSaving,      setCookiesSaving]       = useState(false);
 
   const { data: modelsData } = useGetTtsModels();
 
@@ -189,19 +199,45 @@ export default function Home() {
     stepRef.current = sys.step;
   }, [bufferSystemId]);
 
-  const forceAudioExtraction = transcriptionMode === 'whisper_local';
-  const activeJob = activeSeg >= 0 ? jobs.get(activeSeg) : undefined;
+  // ── Fetch video title when URL changes ────────────────────────────────────
+  useEffect(() => {
+    if (!isValid || !videoId) { setVideoTitle(null); return; }
+    let cancelled = false;
+    fetchVideoInfo(url).then(title => {
+      if (!cancelled) setVideoTitle(title);
+    });
+    return () => { cancelled = true; };
+  }, [url, isValid, videoId]);
 
-  // ── get effective playback rate ───────────────────────────────────────────────
-  const getEffectiveRate = useCallback((job?: SegJob): number => {
-    if (autoSpeedRef.current && job?.suggestedRate) return job.suggestedRate;
+  // ── Audio timeupdate → update current sentence display ───────────────────
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const onTimeUpdate = () => {
+      const seg = playingSegRef.current;
+      if (seg < 0) return;
+      const job = jobsRef.current.get(seg);
+      if (!job?.sentences) return;
+      const t = audio.currentTime;
+      const s = job.sentences.find(s => t >= s.audioStart && t < s.audioEnd);
+      setCurrentSentence(s?.arabicText ?? null);
+    };
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    return () => audio.removeEventListener('timeupdate', onTimeUpdate);
+  }, []);
+
+  const activeJob = activeSeg >= 0 ? jobs.get(activeSeg) : undefined;
+  const activeBufferSys = BUFFER_SYSTEMS.find(s => s.id === bufferSystemId)!;
+
+  // ── Playback rate ─────────────────────────────────────────────────────────
+  const getEffectiveRate = useCallback((_job?: SegJob): number => {
+    if (autoSpeedRef.current) return 1.0; // audio is pre-adjusted
     return manualSpeedRef.current;
   }, []);
 
-  // ── sync jobs state ───────────────────────────────────────────────────────────
   const syncJobs = useCallback(() => setJobs(new Map(jobsRef.current)), []);
 
-  // ── poll a single job ─────────────────────────────────────────────────────────
+  // ── Poll a single job ─────────────────────────────────────────────────────
   const pollJob = useCallback(async (seg: number, jobId: string) => {
     while (true) {
       await new Promise(r => setTimeout(r, POLL_MS));
@@ -214,6 +250,7 @@ export default function Home() {
           progress:         s.progress,
           suggestedRate:    s.suggestedRate ?? null,
           audioDurationSec: s.audioDurationSec ?? null,
+          sentences:        s.sentences ?? null,
         });
         syncJobs();
         if (seg === activeSegRef.current) setProcessingProgress(s.progress || '');
@@ -222,7 +259,7 @@ export default function Home() {
     }
   }, [syncJobs]);
 
-  // ── kick off a segment job ────────────────────────────────────────────────────
+  // ── Kick off a segment job ────────────────────────────────────────────────
   const startSegJob = useCallback(async (seg: number, force = false) => {
     const count = kickCountRef.current.get(seg) ?? 0;
     if (!force && count > 0) return;
@@ -231,24 +268,24 @@ export default function Home() {
     lastRetryRef.current.set(seg, Date.now());
     jobsRef.current.set(seg, {
       jobId: '', status: 'processing', audioUrl: null,
-      progress: '⏳ جاري التحضير...', suggestedRate: null, audioDurationSec: null,
+      progress: '⏳ جاري التحضير...', suggestedRate: null, audioDurationSec: null, sentences: null,
     });
     syncJobs();
     try {
-      const jobId = await postProcess(url, seg, selectedVoice, selectedEngine, forceAudioExtraction);
+      const jobId = await postProcess(url, seg, selectedVoice, selectedEngine);
       const entry = jobsRef.current.get(seg);
       if (entry) { entry.jobId = jobId; jobsRef.current.set(seg, entry); }
       pollJob(seg, jobId);
     } catch {
       jobsRef.current.set(seg, {
         jobId: '', status: 'failed', audioUrl: null,
-        progress: '❌ فشل الاتصال بالخادم', suggestedRate: null, audioDurationSec: null,
+        progress: '❌ فشل الاتصال بالخادم', suggestedRate: null, audioDurationSec: null, sentences: null,
       });
       syncJobs();
     }
-  }, [url, selectedVoice, selectedEngine, forceAudioExtraction, pollJob, syncJobs]);
+  }, [url, selectedVoice, selectedEngine, pollJob, syncJobs]);
 
-  // ── load & play audio for a segment ──────────────────────────────────────────
+  // ── Load & play audio for a segment ──────────────────────────────────────
   const loadAudioForSeg = useCallback((seg: number, job: SegJob, videoTime: number) => {
     if (!audioRef.current || !job.audioUrl) return;
     const audio = audioRef.current;
@@ -256,14 +293,11 @@ export default function Home() {
     playingSegRef.current = seg;
 
     const rate = getEffectiveRate(job);
-    if (autoSpeedRef.current && job.suggestedRate) {
-      setCurrentAutoRate(job.suggestedRate);
-    }
 
     const onReady = () => {
       audio.playbackRate = rate;
       if (offsetInSeg > 0.1)
-        audio.currentTime = Math.min(offsetInSeg / rate, (audio.duration || 999) - 0.1);
+        audio.currentTime = Math.min(offsetInSeg, (audio.duration || 999) - 0.1);
       audio.play().catch(() => {});
     };
     audio.addEventListener('canplay', onReady, { once: true });
@@ -271,27 +305,36 @@ export default function Home() {
     audio.load();
   }, [getEffectiveRate]);
 
-  // ── correct audio drift ───────────────────────────────────────────────────────
+  // ── Correct audio drift (debounced badge) ─────────────────────────────────
   const correctDrift = useCallback((videoTime: number) => {
     const audio = audioRef.current;
     const seg   = playingSegRef.current;
     if (!audio || seg < 0 || !audio.src) return;
 
-    const job = jobsRef.current.get(seg);
+    const job  = jobsRef.current.get(seg);
     const rate = getEffectiveRate(job);
 
-    // Expected audio time accounting for playback rate
     const expectedAudioTime = (videoTime - seg) / rate;
     if (expectedAudioTime < 0 || expectedAudioTime > (audio.duration || 999)) return;
+
     const drift = Math.abs(audio.currentTime - expectedAudioTime);
     if (drift > SYNC_THRESHOLD) {
       audio.currentTime = expectedAudioTime;
-      setSyncStatus('drifted');
-      setTimeout(() => setSyncStatus('synced'), 500);
+      // Only show badge if not already showing (debounce)
+      if (!isDriftingRef.current) {
+        isDriftingRef.current = true;
+        setSyncStatus('drifted');
+        if (driftTimerRef.current) clearTimeout(driftTimerRef.current);
+        driftTimerRef.current = setTimeout(() => {
+          isDriftingRef.current = false;
+          setSyncStatus('synced');
+          driftTimerRef.current = null;
+        }, 1200);
+      }
     }
   }, [getEffectiveRate]);
 
-  // ── YouTube event handlers ────────────────────────────────────────────────────
+  // ── YouTube event handlers ─────────────────────────────────────────────────
   const handleYtReady = (e: any) => {
     ytRef.current = e.target;
     setYtReady(true);
@@ -312,7 +355,7 @@ export default function Home() {
     }
   }, []);
 
-  // ─── HIGH-FREQUENCY SYNC LOOP (250ms) ─────────────────────────────────────────
+  // ── Sync loop (250ms) ──────────────────────────────────────────────────────
   const startSyncLoop = useCallback(() => {
     if (syncLoopRef.current) clearInterval(syncLoopRef.current);
     syncLoopRef.current = setInterval(() => {
@@ -322,8 +365,18 @@ export default function Home() {
       const prev      = lastVideoTimeRef.current;
 
       if (prev >= 0 && Math.abs(videoTime - prev) > SEEK_JUMP_THRESH) {
-        // ── Seek detected ─────────────────────────────────────────────────────
-        setSyncStatus('seeking');
+        // Seek detected — debounced badge
+        if (!isSeekingRef.current) {
+          isSeekingRef.current = true;
+          setSyncStatus('seeking');
+          if (seekTimerRef.current) clearTimeout(seekTimerRef.current);
+          seekTimerRef.current = setTimeout(() => {
+            isSeekingRef.current = false;
+            setSyncStatus('synced');
+            seekTimerRef.current = null;
+          }, 800);
+        }
+
         const step   = stepRef.current;
         const newSeg = getSegStart(videoTime, step);
         const job    = jobsRef.current.get(newSeg);
@@ -345,7 +398,6 @@ export default function Home() {
         } else {
           if (audioRef.current) audioRef.current.pause();
         }
-        setTimeout(() => setSyncStatus('synced'), 700);
       } else {
         correctDrift(videoTime);
       }
@@ -356,9 +408,13 @@ export default function Home() {
 
   const stopSyncLoop = useCallback(() => {
     if (syncLoopRef.current) { clearInterval(syncLoopRef.current); syncLoopRef.current = null; }
+    if (driftTimerRef.current) { clearTimeout(driftTimerRef.current); driftTimerRef.current = null; }
+    if (seekTimerRef.current)  { clearTimeout(seekTimerRef.current);  seekTimerRef.current = null; }
+    isDriftingRef.current = false;
+    isSeekingRef.current  = false;
   }, []);
 
-  // ─── MAIN TRANSLATION LOOP ────────────────────────────────────────────────────
+  // ── Main translation loop ──────────────────────────────────────────────────
   const startTranslation = useCallback(async () => {
     if (!ytRef.current || !isValid || !selectedVoice) return;
 
@@ -375,7 +431,7 @@ export default function Home() {
     setHasStarted(true);
     setIsWaitingForProcess(false);
     setSyncStatus('synced');
-    setCurrentAutoRate(null);
+    setCurrentSentence(null);
 
     const dur  = ytRef.current.getDuration() || duration;
     const step = stepRef.current;
@@ -393,7 +449,6 @@ export default function Home() {
           setProcessingProgress('');
         }
 
-        // ── Ensure current segment is being processed ─────────────────────────
         const currentJob = jobsRef.current.get(seg);
         if (!currentJob) {
           startSegJob(seg);
@@ -403,25 +458,18 @@ export default function Home() {
           if (count <= MAX_RETRIES && Date.now() - lastRetry > 5000) startSegJob(seg, true);
         }
 
-        // ── Pre-fetch next segment (Buffer B/C overlap) ───────────────────────
-        // Start PREFETCH_BEFORE seconds before segment ends
+        // Pre-fetch next buffers
         const timeInSeg = videoTime - seg;
         if (timeInSeg >= step - PREFETCH_BEFORE) {
           const nextSeg = seg + step;
-          if (nextSeg < dur && !kickCountRef.current.has(nextSeg)) {
-            startSegJob(nextSeg);
-          }
-          // Also pre-fetch the one after next for truly seamless buffering
+          if (nextSeg < dur && !kickCountRef.current.has(nextSeg)) startSegJob(nextSeg);
           const nextNextSeg = seg + step * 2;
-          if (nextNextSeg < dur && !kickCountRef.current.has(nextNextSeg)) {
-            startSegJob(nextNextSeg);
-          }
+          if (nextNextSeg < dur && !kickCountRef.current.has(nextNextSeg)) startSegJob(nextNextSeg);
         }
 
         const freshJob = jobsRef.current.get(seg);
 
         if (!freshJob || freshJob.status === 'processing') {
-          // ── Waiting: pause video until segment ready ──────────────────────
           if (!waitingRef.current) {
             waitingRef.current = true;
             setIsWaitingForProcess(true);
@@ -431,7 +479,6 @@ export default function Home() {
           if (freshJob?.progress) setProcessingProgress(freshJob.progress);
 
         } else if (freshJob.status === 'completed') {
-          // ── Ready: resume video and sync audio ────────────────────────────
           if (waitingRef.current) {
             waitingRef.current = false;
             setIsWaitingForProcess(false);
@@ -442,7 +489,6 @@ export default function Home() {
           }
 
         } else if (freshJob.status === 'failed') {
-          // ── Failed: unblock video, skip audio ─────────────────────────────
           if (waitingRef.current && (kickCountRef.current.get(seg) ?? 0) > MAX_RETRIES) {
             waitingRef.current = false;
             setIsWaitingForProcess(false);
@@ -457,6 +503,7 @@ export default function Home() {
       setIsRunning(false);
       setIsWaitingForProcess(false);
       waitingRef.current = false;
+      setCurrentSentence(null);
     };
 
     runLoop();
@@ -469,7 +516,7 @@ export default function Home() {
     setIsRunning(false);
     setIsWaitingForProcess(false);
     setSyncStatus('synced');
-    setCurrentAutoRate(null);
+    setCurrentSentence(null);
     if (ytRef.current) ytRef.current.pauseVideo();
     if (audioRef.current) audioRef.current.pause();
     activeSegRef.current  = -1;
@@ -498,9 +545,7 @@ export default function Home() {
     toast({ title: 'تم حذف الكوكيز' });
   };
 
-  const activeBufferSys = BUFFER_SYSTEMS.find(s => s.id === bufferSystemId)!;
-
-  // ─── Render ───────────────────────────────────────────────────────────────────
+  // ─── Render ───────────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-6 flex flex-col items-center" dir="rtl">
       <div className="w-full max-w-2xl space-y-4">
@@ -527,37 +572,30 @@ export default function Home() {
               className="bg-slate-800 border-slate-700 text-slate-100 placeholder:text-slate-500 text-left"
               dir="ltr"
             />
+            {/* Video title */}
+            <AnimatePresence>
+              {videoTitle && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="flex items-start gap-2 bg-slate-800/50 rounded-lg px-3 py-2 border border-slate-700/40"
+                >
+                  <Youtube className="w-3.5 h-3.5 text-red-400 mt-0.5 shrink-0" />
+                  <span className="text-xs text-slate-300 leading-relaxed line-clamp-2">{videoTitle}</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
 
-          {/* Transcription Mode */}
-          <div className="space-y-1.5">
-            <label className="text-xs text-slate-400 font-medium flex items-center gap-1.5">
-              <Mic className="w-3.5 h-3.5" />
-              طريقة استخراج النص
-            </label>
-            <div className="grid grid-cols-2 gap-2">
-              {TRANSCRIPTION_MODES.map(mode => (
-                <button
-                  key={mode.value}
-                  onClick={() => setTranscriptionMode(mode.value)}
-                  disabled={isRunning}
-                  className={`relative p-3 rounded-lg border text-right transition-all ${
-                    transcriptionMode === mode.value
-                      ? 'border-violet-500 bg-violet-500/10 text-violet-200'
-                      : 'border-slate-700 bg-slate-800/50 text-slate-400 hover:border-slate-600'
-                  } ${isRunning ? 'opacity-50 cursor-not-allowed' : ''}`}
-                >
-                  <span className="absolute top-2 left-2 text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded-full font-medium">مجاني</span>
-                  <div className="font-semibold text-sm mb-0.5">{mode.badge} {mode.label}</div>
-                  <div className="text-[11px] opacity-60">{mode.description}</div>
-                </button>
-              ))}
+          {/* Transcription info (Whisper only) */}
+          <div className="flex items-center gap-2 bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/30">
+            <span className="text-base">🎙️</span>
+            <div>
+              <p className="text-xs font-medium text-slate-300">Whisper المحلي</p>
+              <p className="text-[11px] text-slate-500">يُنزّل الصوت → VAD → Whisper → جملة بجملة مع ضبط التوقيت</p>
             </div>
-            <div className="text-[11px] text-slate-500 bg-slate-800/30 rounded-lg px-3 py-2">
-              {transcriptionMode === 'captions'
-                ? '⚡ يستخرج الترجمة النصية المدمجة من يوتيوب — أسرع طريقة'
-                : '🎙️ يُنزّل الصوت → VAD (تنقية) → Whisper → تحسين — مجاني 100%'}
-            </div>
+            <span className="mr-auto text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full shrink-0">مجاني</span>
           </div>
 
           {/* Buffer System */}
@@ -638,30 +676,21 @@ export default function Home() {
               سرعة الصوت
             </label>
 
-            {/* Auto-speed toggle */}
             <div className="flex items-center justify-between bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/50">
               <div className="flex items-center gap-2">
                 <Zap className="w-3.5 h-3.5 text-amber-400" />
                 <div>
                   <div className="text-xs font-medium text-slate-200">سرعة تلقائية</div>
-                  <div className="text-[10px] text-slate-500">يضبط تلقائياً لمنع تأخر الصوت</div>
+                  <div className="text-[10px] text-slate-500">الصوت مضبوط مسبقاً جملة بجملة عبر atempo</div>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                {autoSpeed && currentAutoRate && (
-                  <span className="text-[10px] text-amber-400 font-mono bg-amber-900/20 px-2 py-0.5 rounded-full">
-                    {currentAutoRate.toFixed(1)}x
-                  </span>
-                )}
-                <Switch
-                  checked={autoSpeed}
-                  onCheckedChange={setAutoSpeed}
-                  disabled={isRunning}
-                />
-              </div>
+              <Switch
+                checked={autoSpeed}
+                onCheckedChange={setAutoSpeed}
+                disabled={isRunning}
+              />
             </div>
 
-            {/* Manual speed slider */}
             <div className={`space-y-1.5 transition-opacity ${autoSpeed ? 'opacity-40 pointer-events-none' : ''}`}>
               <div className="flex items-center justify-between px-1">
                 <span className="text-[10px] text-slate-500">سرعة يدوية</span>
@@ -670,9 +699,9 @@ export default function Home() {
                 </span>
               </div>
               <div className="flex items-center gap-3">
-                <span className="text-[10px] text-slate-500 font-mono shrink-0">1.0x</span>
+                <span className="text-[10px] text-slate-500 font-mono shrink-0">0.8x</span>
                 <Slider
-                  value={[manualSpeed]} min={1.0} max={2.0} step={0.1}
+                  value={[manualSpeed]} min={0.8} max={2.0} step={0.1}
                   onValueChange={([v]) => setManualSpeed(Math.round(v * 10) / 10)}
                   className="flex-1"
                 />
@@ -691,7 +720,11 @@ export default function Home() {
                   videoId={videoId!}
                   onReady={handleYtReady}
                   onStateChange={handleYtStateChange}
-                  opts={{ width: '100%', height: '100%', playerVars: { autoplay: 0, controls: 1, rel: 0 } }}
+                  opts={{
+                    width: '100%',
+                    height: '100%',
+                    playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 0 },
+                  }}
                   className="w-full h-full"
                 />
               </div>
@@ -725,35 +758,30 @@ export default function Home() {
                 )}
               </AnimatePresence>
 
-              {/* Sync status badge */}
+              {/* Sync badge — debounced, no flicker */}
               <AnimatePresence>
                 {isRunning && syncStatus !== 'synced' && (
                   <motion.div
-                    initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
+                    initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 4 }}
                     className="absolute bottom-3 left-3 z-20"
                   >
                     <span className={`text-xs px-2 py-1 rounded-full font-medium ${
                       syncStatus === 'seeking'
                         ? 'bg-amber-500/90 text-white'
-                        : 'bg-blue-500/90 text-white'
+                        : 'bg-blue-500/80 text-white'
                     }`}>
-                      {syncStatus === 'seeking' ? '⏩ تزامن الصوت...' : '🔄 ضبط الصوت...'}
+                      {syncStatus === 'seeking' ? '⏩ جارٍ التزامن...' : '🔄 ضبط الصوت'}
                     </span>
                   </motion.div>
                 )}
               </AnimatePresence>
 
-              {/* Sync OK + speed badge */}
+              {/* Synced badge */}
               {isRunning && syncStatus === 'synced' && activeJob?.status === 'completed' && (
-                <div className="absolute bottom-3 left-3 z-20 flex gap-1.5">
+                <div className="absolute bottom-3 left-3 z-20">
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
                     🔊 متزامن
                   </span>
-                  {autoSpeed && currentAutoRate && (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                      ⚡ {currentAutoRate.toFixed(1)}x
-                    </span>
-                  )}
                 </div>
               )}
             </div>
@@ -761,6 +789,53 @@ export default function Home() {
         )}
 
         <audio ref={audioRef} className="hidden" />
+
+        {/* Current Sentence Display */}
+        <AnimatePresence>
+          {isRunning && (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+            >
+              <Card className="bg-slate-900/60 border-slate-700/60 p-4">
+                <div className="flex items-start gap-3">
+                  <div className="shrink-0 mt-0.5">
+                    <div className="w-7 h-7 rounded-full bg-violet-500/20 border border-violet-500/40 flex items-center justify-center">
+                      <BookOpen className="w-3.5 h-3.5 text-violet-400" />
+                    </div>
+                  </div>
+                  <div className="flex-1 min-h-[2.5rem] flex items-center">
+                    <AnimatePresence mode="wait">
+                      {currentSentence ? (
+                        <motion.p
+                          key={currentSentence}
+                          initial={{ opacity: 0, y: 4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{ duration: 0.2 }}
+                          className="text-white text-base leading-relaxed font-medium text-right w-full"
+                        >
+                          {currentSentence}
+                        </motion.p>
+                      ) : (
+                        <motion.p
+                          key="waiting"
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          className="text-slate-500 text-sm text-right w-full"
+                        >
+                          {isWaitingForProcess ? processingProgress || 'جاري التحضير...' : 'في انتظار بدء الكلام...'}
+                        </motion.p>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                </div>
+              </Card>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Control Button */}
         {isValid && ytReady && (
@@ -774,7 +849,7 @@ export default function Home() {
                 <Play className="w-4 h-4" />
                 شغّل مع الترجمة العربية
                 <span className="text-xs opacity-60">
-                  ({transcriptionMode === 'captions' ? '⚡ ترجمات' : '🎙️ Whisper'} + {TRANSLATION_ENGINES.find(e => e.value === selectedEngine)?.label})
+                  (🎙️ Whisper + {TRANSLATION_ENGINES.find(e => e.value === selectedEngine)?.label})
                 </span>
               </Button>
             ) : (
@@ -803,6 +878,7 @@ export default function Home() {
             <div className="flex flex-wrap gap-1.5">
               {[...jobs.entries()].sort((a, b) => a[0] - b[0]).map(([seg, job], idx) => {
                 const bufLabel = idx === 0 ? 'A' : idx === 1 ? 'B' : idx === 2 ? 'C' : `${idx + 1}`;
+                const sentCount = job.sentences?.length ?? null;
                 return (
                   <div
                     key={seg}
@@ -820,8 +896,8 @@ export default function Home() {
                      job.status === 'processing' ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
                     <span className="font-bold text-[10px] opacity-60">Buffer {bufLabel}</span>
                     <span>{segLabel(seg)}</span>
-                    {job.suggestedRate && (
-                      <span className="text-[9px] opacity-50">{job.suggestedRate.toFixed(1)}x</span>
+                    {sentCount !== null && (
+                      <span className="text-[9px] opacity-50">{sentCount} جملة</span>
                     )}
                   </div>
                 );

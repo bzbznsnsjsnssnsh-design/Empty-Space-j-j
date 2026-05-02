@@ -2,13 +2,23 @@ import { Router, type IRouter } from "express";
 import { createReadStream, existsSync } from "fs";
 import { ProcessVideoBody, GetJobStatusParams, GetAudioParams } from "@workspace/api-zod";
 import { createJob, getJob } from "./jobs.js";
-import { processVideoSegment, getAudioPath, TTS_VOICES } from "./processor.js";
+import { processVideoSegment, getAudioPath, TTS_VOICES, getVideoInfo } from "./processor.js";
 import { saveCookies, deleteCookies, hasCookies } from "./cookies.js";
 
 const router: IRouter = Router();
 
 router.get("/translate/models", (_req, res) => {
   res.json({ voices: TTS_VOICES });
+});
+
+router.get("/translate/info", async (req, res) => {
+  const { url } = req.query;
+  if (!url || typeof url !== "string") {
+    res.status(400).json({ error: "url required" });
+    return;
+  }
+  const info = await getVideoInfo(url);
+  res.json(info);
 });
 
 router.get("/translate/cookies/status", async (_req, res) => {
@@ -42,7 +52,7 @@ router.post("/translate/process", async (req, res) => {
     return;
   }
 
-  const { videoUrl, startTime, voice, translationEngine, forceAudioExtraction } = parsed.data;
+  const { videoUrl, startTime, voice, translationEngine } = parsed.data;
   const job = createJob(startTime);
 
   processVideoSegment({
@@ -51,7 +61,7 @@ router.post("/translate/process", async (req, res) => {
     startTime,
     voice,
     translationEngine: translationEngine as any,
-    forceAudioExtraction,
+    forceAudioExtraction: true,
   }).catch(() => {});
 
   res.json({ jobId: job.jobId, status: job.status, message: "بدأت المعالجة" });
@@ -81,6 +91,7 @@ router.get("/translate/status/:jobId", (req, res) => {
     startTime: job.startTime,
     suggestedRate: job.suggestedRate ?? null,
     audioDurationSec: job.audioDurationSec ?? null,
+    sentences: job.sentences ?? null,
   });
 });
 
