@@ -452,8 +452,8 @@ export default function Home() {
         if (job?.status === 'completed' && job.audioUrl) {
           const audio = audioRef.current;
           if (audio) {
-            // Always snap to sentence start on any seek — clean reading from sentence beginning
-            const snap = true;
+            // Snap to sentence start only for sentence-nav buttons; interpolate for regular seek
+            const snap = isSentenceNavRef.current;
             isSentenceNavRef.current = false;
 
             if (playingSegRef.current === newSeg) {
@@ -523,9 +523,8 @@ export default function Home() {
           if (count <= MAX_RETRIES && Date.now() - lastRetry > 5000) startSegJob(seg, true);
         }
 
-        // Pre-fetch next buffers
-        const timeInSeg = videoTime - seg;
-        if (timeInSeg >= step - PREFETCH_BEFORE) {
+        // Pre-fetch next buffers immediately once current segment completes — no time gating
+        if (currentJob?.status === 'completed') {
           const nextSeg = seg + step;
           if (nextSeg < dur && !kickCountRef.current.has(nextSeg)) startSegJob(nextSeg);
           const nextNextSeg = seg + step * 2;
