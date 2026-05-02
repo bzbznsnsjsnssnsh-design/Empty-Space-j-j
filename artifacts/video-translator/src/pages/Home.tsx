@@ -146,6 +146,7 @@ export default function Home() {
   const lastVideoTimeRef    = useRef<number>(-1);
   const playingSegRef       = useRef<number>(-1);
   const currentSentIdxRef   = useRef<number>(-1);   // which sentence is currently playing
+  const audioLoadedForSent  = useRef<number>(-1);   // which sentence actually has audio loaded
   const navGraceRef         = useRef<number>(0);     // timestamp until nav grace is active
   const pendingCanplayRef   = useRef<(() => void) | null>(null);
   const syncLoopRef         = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -214,8 +215,9 @@ export default function Home() {
     if (!audio) return;
 
     cancelPendingLoad();
-    playingSegRef.current    = seg;
+    playingSegRef.current     = seg;
     currentSentIdxRef.current = sentIdx;
+    audioLoadedForSent.current = sentIdx;
     setCurrentSentenceIdx(sentIdx);
 
     const job = jobsRef.current.get(seg);
@@ -320,35 +322,46 @@ export default function Home() {
         s => relTime >= s.videoStart && relTime < s.videoEnd
       );
 
-      // Update sentence display even during grace (so user sees correct text)
-      if (sentenceIdx >= 0 && sentenceIdx !== currentSentIdxRef.current && Date.now() >= navGraceRef.current) {
-        const s = job.sentences[sentenceIdx];
+      const inGrace = Date.now() < navGraceRef.current;
 
-        if (s.audioUrl && s.sentenceStatus === 'completed') {
-          // Sentence ready — switch audio
-          loadSentenceAudio(seg, sentenceIdx, s.audioUrl, 0);
-        } else {
-          // Sentence not ready yet — update display only, audio stays quiet
-          currentSentIdxRef.current = sentenceIdx;
-          setCurrentSentenceIdx(sentenceIdx);
-          setCurrentSentence(s.arabicText || null);
-        }
-      } else if (sentenceIdx !== currentSentIdxRef.current && Date.now() >= navGraceRef.current) {
-        // Between sentences or no sentence found
-        if (sentenceIdx < 0) {
-          audioRef.current?.pause();
-          currentSentIdxRef.current = -1;
-          setCurrentSentenceIdx(-1);
-          setCurrentSentence(null);
-        }
-      }
-
-      // Handle segment change while in nav grace
-      if (seg !== playingSegRef.current && Date.now() >= navGraceRef.current) {
+      if (!inGrace) {
         if (sentenceIdx >= 0) {
           const s = job.sentences[sentenceIdx];
-          if (s.audioUrl && s.sentenceStatus === 'completed') {
+
+          // Update display text whenever we're in a new sentence
+          if (sentenceIdx !== currentSentIdxRef.current) {
+            currentSentIdxRef.current = sentenceIdx;
+            setCurrentSentenceIdx(sentenceIdx);
+            setCurrentSentence(s.arabicText || null);
+            // Reset audioLoadedForSent so we try to load audio for this sentence
+            if (audioLoadedForSent.current !== sentenceIdx) {
+              audioLoadedForSent.current = -1;
+            }
+          }
+
+          // Load audio if:
+          // 1. Sentence is completed AND audio not yet loaded for this sentence
+          // 2. OR segment changed and audio needs reloading
+          if (
+            s.audioUrl &&
+            s.sentenceStatus === 'completed' &&
+            audioLoadedForSent.current !== sentenceIdx
+          ) {
             loadSentenceAudio(seg, sentenceIdx, s.audioUrl, 0);
+          } else if (!s.audioUrl || s.sentenceStatus !== 'completed') {
+            // Sentence not ready yet — pause audio, keep display updated
+            if (audioRef.current && !audioRef.current.paused) {
+              audioRef.current.pause();
+            }
+          }
+        } else {
+          // Between sentences — no match
+          if (currentSentIdxRef.current >= 0) {
+            audioRef.current?.pause();
+            currentSentIdxRef.current  = -1;
+            audioLoadedForSent.current = -1;
+            setCurrentSentenceIdx(-1);
+            setCurrentSentence(null);
           }
         }
       }
@@ -412,12 +425,13 @@ export default function Home() {
   const startTranslation = useCallback(async () => {
     if (!ytRef.current || !isValid || !selectedVoice) return;
 
-    stopRequestedRef.current  = false;
-    waitingRef.current        = false;
-    lastVideoTimeRef.current  = -1;
-    playingSegRef.current     = -1;
-    currentSentIdxRef.current = -1;
-    navGraceRef.current       = 0;
+    stopRequestedRef.current   = false;
+    waitingRef.current         = false;
+    lastVideoTimeRef.current   = -1;
+    playingSegRef.current      = -1;
+    currentSentIdxRef.current  = -1;
+    audioLoadedForSent.current = -1;
+    navGraceRef.current        = 0;
     jobsRef.current.clear();
     kickCountRef.current.clear();
     lastRetryRef.current.clear();
@@ -503,8 +517,8 @@ export default function Home() {
   }, [isValid, selectedVoice, selectedEngine, url, duration, syncJobs, startSegJob, startSyncLoop, stopSyncLoop]);
 
   const stopTranslation = useCallback(() => {
-    stopRequestedRef.current = true;
-    waitingRef.current       = false;
+    stopRequestedRef.current   = true;
+    waitingRef.current         = false;
     stopSyncLoop();
     setIsRunning(false);
     setIsWaitingForProcess(false);
@@ -512,9 +526,10 @@ export default function Home() {
     setCurrentSentenceIdx(-1);
     if (ytRef.current) ytRef.current.pauseVideo();
     if (audioRef.current) { audioRef.current.pause(); audioRef.current.src = ''; }
-    activeSegRef.current      = -1;
-    playingSegRef.current     = -1;
-    currentSentIdxRef.current = -1;
+    activeSegRef.current       = -1;
+    playingSegRef.current      = -1;
+    currentSentIdxRef.current  = -1;
+    audioLoadedForSent.current = -1;
     setActiveSeg(-1);
   }, [stopSyncLoop]);
 
