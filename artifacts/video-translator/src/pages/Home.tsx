@@ -778,16 +778,17 @@ export default function Home() {
                       <BookOpen className="w-3.5 h-3.5 text-violet-400" />
                     </div>
                   </div>
-                  <div className="flex-1 min-h-[2.5rem] flex items-center">
-                    <AnimatePresence mode="sync">
+                  <div className="flex-1 min-h-[2.5rem] relative flex items-center overflow-hidden">
+                    <AnimatePresence>
                       {currentSentence ? (
                         <motion.p
                           key={currentSentenceIdx}
-                          initial={{ opacity: 0, y: 3 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: -3 }}
-                          transition={{ duration: 0.08 }}
-                          className="text-white text-base leading-relaxed font-medium text-right w-full"
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.18, ease: 'easeInOut' }}
+                          style={{ position: 'absolute', width: '100%' }}
+                          className="text-white text-base leading-relaxed font-medium text-right"
                         >
                           {currentSentence}
                         </motion.p>
@@ -797,8 +798,9 @@ export default function Home() {
                           initial={{ opacity: 0 }}
                           animate={{ opacity: 1 }}
                           exit={{ opacity: 0 }}
-                          transition={{ duration: 0.08 }}
-                          className="text-slate-500 text-sm text-right w-full"
+                          transition={{ duration: 0.18, ease: 'easeInOut' }}
+                          style={{ position: 'absolute', width: '100%' }}
+                          className="text-slate-500 text-sm text-right"
                         >
                           {isWaitingForProcess ? processingProgress || 'جاري التحضير...' : 'في انتظار بدء الكلام...'}
                         </motion.p>

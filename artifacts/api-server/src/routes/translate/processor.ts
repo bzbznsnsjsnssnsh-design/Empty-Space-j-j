@@ -471,9 +471,10 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
         const originalDuration = Math.max(0.1, ws.end - ws.start);
         const rawAtempo        = ttsDuration / originalDuration;
-        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+        // +0.2 boost above the sync-calculated speed (user preference)
+        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo + 0.2));
 
-        logger.info({ jobId, i, originalDuration, ttsDuration, clampedAtempo }, "Sentence atempo");
+        logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo }, "Sentence atempo");
 
         let usedPath = ttsRaw;
         if (Math.abs(clampedAtempo - 1.0) > 0.04) {
