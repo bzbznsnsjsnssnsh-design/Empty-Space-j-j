@@ -43,8 +43,46 @@ if (ytDlpBinDir && !process.env.PATH?.includes(ytDlpBinDir)) {
 }
 
 const SEGMENT_DURATION = 60;
-const MIN_ATEMPO = 0.8;
+const MIN_ATEMPO = 1.0;   // never slow down TTS below natural speed
 const MAX_ATEMPO = 2.0;
+
+// ── Arabic number-to-words conversion ──────────────────────────────────────
+function numberToArabicWords(n: number): string {
+  if (!Number.isFinite(n) || n < 0 || n > 999_999) return String(Math.round(n));
+  const whole = Math.floor(n);
+  const ones  = ['صفر','واحد','اثنان','ثلاثة','أربعة','خمسة','ستة','سبعة','ثمانية','تسعة',
+                  'عشرة','أحد عشر','اثنا عشر','ثلاثة عشر','أربعة عشر','خمسة عشر',
+                  'ستة عشر','سبعة عشر','ثمانية عشر','تسعة عشر'];
+  const tens  = ['','','عشرون','ثلاثون','أربعون','خمسون','ستون','سبعون','ثمانون','تسعون'];
+  const huns  = ['','مائة','مئتان','ثلاثمائة','أربعمائة','خمسمائة','ستمائة','سبعمائة','ثمانمائة','تسعمائة'];
+
+  function toWords(x: number): string {
+    if (x === 0) return '';
+    if (x < 20)  return ones[x];
+    if (x < 100) { const t = Math.floor(x/10), o = x%10; return o > 0 ? `${ones[o]} و${tens[t]}` : tens[t]; }
+    if (x < 1000) { const h = Math.floor(x/100), r = x%100; return r > 0 ? `${huns[h]} و${toWords(r)}` : huns[h]; }
+    const th = Math.floor(x/1000), r = x%1000;
+    const thWord = th===1 ? 'ألف' : th===2 ? 'ألفان' : th<=10 ? `${ones[th]} آلاف` : `${toWords(th)} ألف`;
+    return r > 0 ? `${thWord} و${toWords(r)}` : thWord;
+  }
+  return whole === 0 ? 'صفر' : toWords(whole);
+}
+
+// Replace Western Arabic numerals with spoken Arabic words before TTS
+function prepareTextForTTS(text: string): string {
+  return text
+    .replace(/\b(\d+(?:\.\d+)?)\b/g, (match) => {
+      const num = parseFloat(match);
+      if (Number.isInteger(num) && num >= 0 && num < 1_000_000) {
+        return numberToArabicWords(num);
+      }
+      return match;
+    })
+    // Remove characters that confuse TTS (parentheses, brackets)
+    .replace(/[()[\]{}]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 function isOpenAIConfigured(): boolean {
   const key = process.env.AI_INTEGRATIONS_OPENAI_API_KEY || "";
@@ -453,11 +491,14 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
         const ttsRaw   = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
         const ttsFinal = join(tmpDir, `${jobId}-s${i}-final.mp3`);
 
+        // Prepare text: convert numbers to Arabic words for proper TTS pronunciation
+        const ttsText = prepareTextForTTS(arabicText);
+
         // TTS with up to 3 retries
         let ttsOk = false;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            await synthesizeEdgeTTS(arabicText, voice, 1.0, ttsRaw);
+            await synthesizeEdgeTTS(ttsText, voice, 1.0, ttsRaw);
             if (existsSync(ttsRaw)) { ttsOk = true; break; }
           } catch (ttsErr: any) {
             logger.warn({ jobId, i, attempt, err: ttsErr?.message }, "TTS attempt failed");
@@ -470,13 +511,15 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
         if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
 
         const originalDuration = Math.max(0.1, ws.end - ws.start);
-        const rawAtempo        = ttsDuration / originalDuration;
-        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+        // Only speed up when TTS is longer than video window — never slow down
+        const rawAtempo     = ttsDuration / originalDuration;
+        const clampedAtempo = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
 
-        logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo }, "Sentence atempo");
+        logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo, ttsText: ttsText.slice(0,60) }, "Sentence atempo");
 
         let usedPath = ttsRaw;
-        if (Math.abs(clampedAtempo - 1.0) > 0.04) {
+        // Only apply atempo when TTS needs to be sped up meaningfully (> 4%)
+        if (clampedAtempo > 1.04) {
           try {
             await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
             if (existsSync(ttsFinal)) {
