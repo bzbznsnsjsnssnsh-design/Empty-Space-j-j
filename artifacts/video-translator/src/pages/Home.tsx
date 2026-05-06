@@ -145,9 +145,10 @@ export default function Home() {
   const stepRef             = useRef<number>(SEGMENT_STEP);
   const lastVideoTimeRef    = useRef<number>(-1);
   const playingSegRef       = useRef<number>(-1);
-  const currentSentIdxRef    = useRef<number>(-1);  // which sentence is currently playing
-  const audioLoadedForSent   = useRef<number>(-1);  // which sentence actually has audio loaded
-  const currentSentTextRef   = useRef<string | null>(null); // latest displayed text (avoids stale closures)
+  const currentSentIdxRef    = useRef<number>(-1);  // which sentence is currently displaying/playing
+  const audioLoadedForSent   = useRef<number>(-1);  // which sentence audio is loaded (may lag display)
+  const currentSentTextRef   = useRef<string | null>(null); // avoids stale closures in callback
+  const waitForFinishRef     = useRef<boolean>(false); // true = letting prev sentence audio complete
   const navGraceRef          = useRef<number>(0);   // timestamp until nav grace is active
   const pendingCanplayRef   = useRef<(() => void) | null>(null);
   const syncLoopRef         = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -297,9 +298,11 @@ export default function Home() {
     }
   }, []);
 
-  // ── Video-driven sync loop (100ms) ────────────────────────────────────────
-  // Video position is the SOLE authority — audio follows video, never ahead.
-  // No audio.ended auto-advance: audio stops when sentence ends in video time.
+  // ── Hybrid sync loop (100ms) ──────────────────────────────────────────────
+  // Video position triggers sentence START.
+  // If audio hasn't finished when video crosses a boundary → we let it finish
+  // (waitForFinishRef mode) before loading the next sentence.
+  // Safety valve: if video is 2+ sentences ahead, we give up and catch up.
   const startSyncLoop = useCallback(() => {
     if (syncLoopRef.current) clearInterval(syncLoopRef.current);
     syncLoopRef.current = setInterval(() => {
@@ -327,13 +330,76 @@ export default function Home() {
         return;
       }
 
-      if (sentenceIdx >= 0) {
-        const s = job.sentences[sentenceIdx];
+      const audio = audioRef.current;
+      const audioActive = !!(audio && !audio.paused && !audio.ended && audio.src);
 
-        // ── Update display text ────────────────────────────────────────────
+      // ── "Finish sentence" mode ─────────────────────────────────────────────
+      // We're waiting for the previous sentence's audio to complete before
+      // loading the next one. Only update display text, don't load audio yet.
+      if (waitForFinishRef.current) {
+        if (!audioActive) {
+          // Audio finished — exit wait mode and allow loading next sentence
+          waitForFinishRef.current   = false;
+          audioLoadedForSent.current = -1;
+          // Fall through to normal handling below
+        } else {
+          // Still finishing — check if video has jumped too far ahead (2+ sentences)
+          const videoBeyond = sentenceIdx >= 0
+            ? sentenceIdx - currentSentIdxRef.current
+            : 0;
+          if (videoBeyond > 1) {
+            // Too far behind — give up, cut audio and catch up immediately
+            waitForFinishRef.current   = false;
+            audioLoadedForSent.current = -1;
+            audio!.pause();
+            // Fall through to normal handling below
+          } else {
+            // Still within one sentence of tolerance — update display only
+            if (sentenceIdx >= 0) {
+              const s       = job.sentences[sentenceIdx];
+              const newText = s.arabicText || null;
+              // Advance display index to keep text in sync with video
+              if (sentenceIdx !== currentSentIdxRef.current) {
+                currentSentIdxRef.current = sentenceIdx;
+                setCurrentSentenceIdx(sentenceIdx);
+              }
+              if (newText && newText !== currentSentTextRef.current) {
+                currentSentTextRef.current = newText;
+                setCurrentSentence(newText);
+              }
+            }
+            lastVideoTimeRef.current = videoTime;
+            return; // keep waiting — don't load new audio yet
+          }
+        }
+      }
+
+      // ── Normal sentence handling ───────────────────────────────────────────
+      if (sentenceIdx >= 0) {
+        const s       = job.sentences[sentenceIdx];
         const newText = s.arabicText || null;
+
         if (sentenceIdx !== currentSentIdxRef.current) {
-          // Entered a new sentence — reset audio tracking
+          // Video crossed into a new sentence
+          const loadedForPrev = audioLoadedForSent.current === currentSentIdxRef.current;
+          const prevIsPlaying = audioActive && loadedForPrev && currentSentIdxRef.current >= 0;
+
+          if (prevIsPlaying) {
+            // Prev sentence still speaking → enter "finish sentence" mode
+            waitForFinishRef.current  = true;
+            // Advance display to new sentence so text is correct
+            currentSentIdxRef.current = sentenceIdx;
+            setCurrentSentenceIdx(sentenceIdx);
+            if (newText !== currentSentTextRef.current) {
+              currentSentTextRef.current = newText;
+              setCurrentSentence(newText);
+            }
+            // audioLoadedForSent stays pointing to prev — audio keeps playing
+            lastVideoTimeRef.current = videoTime;
+            return;
+          }
+
+          // No audio to wait for — switch immediately
           currentSentIdxRef.current  = sentenceIdx;
           audioLoadedForSent.current = -1;
           setCurrentSentenceIdx(sentenceIdx);
@@ -347,9 +413,7 @@ export default function Home() {
           setCurrentSentence(newText);
         }
 
-        // ── Load audio ─────────────────────────────────────────────────────
-        // Condition: sentence completed AND not yet loaded for this index.
-        // No !audioPlaying guard — video position drives, we cut old audio if needed.
+        // Load audio: sentence completed AND not yet loaded for this index
         if (
           s.audioUrl &&
           s.sentenceStatus === 'completed' &&
@@ -359,10 +423,10 @@ export default function Home() {
         }
 
       } else {
-        // Between sentences or no sentence detected — pause audio silently
+        // Between sentences — pause audio and clear display
         if (currentSentIdxRef.current >= 0) {
-          const audio = audioRef.current;
           if (audio && !audio.paused) audio.pause();
+          waitForFinishRef.current   = false;
           currentSentIdxRef.current  = -1;
           audioLoadedForSent.current = -1;
           currentSentTextRef.current = null;
@@ -372,7 +436,7 @@ export default function Home() {
       }
 
       lastVideoTimeRef.current = videoTime;
-    }, 100); // 100ms for tighter sync
+    }, 100);
   }, [loadSentenceAudio]);
 
   const stopSyncLoop = useCallback(() => {
@@ -437,6 +501,7 @@ export default function Home() {
     currentSentIdxRef.current   = -1;
     audioLoadedForSent.current  = -1;
     currentSentTextRef.current  = null;
+    waitForFinishRef.current    = false;
     navGraceRef.current         = 0;
     jobsRef.current.clear();
     kickCountRef.current.clear();
@@ -537,6 +602,7 @@ export default function Home() {
     currentSentIdxRef.current   = -1;
     audioLoadedForSent.current  = -1;
     currentSentTextRef.current  = null;
+    waitForFinishRef.current    = false;
     setActiveSeg(-1);
   }, [stopSyncLoop]);
 
