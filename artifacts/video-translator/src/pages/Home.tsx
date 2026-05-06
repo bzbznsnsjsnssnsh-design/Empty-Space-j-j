@@ -325,39 +325,43 @@ export default function Home() {
       const inGrace = Date.now() < navGraceRef.current;
 
       if (!inGrace) {
+        const audio = audioRef.current;
+        // Is audio currently mid-playback for the loaded sentence?
+        const audioPlaying = audio && !audio.paused && !audio.ended && !!audio.src;
+
         if (sentenceIdx >= 0) {
           const s = job.sentences[sentenceIdx];
 
-          // Update display text whenever we're in a new sentence
+          // Always update display text immediately — no waiting
           if (sentenceIdx !== currentSentIdxRef.current) {
             currentSentIdxRef.current = sentenceIdx;
             setCurrentSentenceIdx(sentenceIdx);
             setCurrentSentence(s.arabicText || null);
-            // Reset audioLoadedForSent so we try to load audio for this sentence
-            if (audioLoadedForSent.current !== sentenceIdx) {
+            // Only reset audio tracking if audio isn't playing the loaded sentence
+            // (if it IS playing, audio.ended will handle the natural transition)
+            if (!audioPlaying || audioLoadedForSent.current !== sentenceIdx) {
               audioLoadedForSent.current = -1;
             }
+          } else if (s.arabicText && s.arabicText !== currentSentence) {
+            // Text arrived after sentence was already entered (still translating)
+            setCurrentSentence(s.arabicText);
           }
 
-          // Load audio if:
-          // 1. Sentence is completed AND audio not yet loaded for this sentence
-          // 2. OR segment changed and audio needs reloading
-          if (
+          // Load audio only if:
+          // — sentence audio not yet loaded for this index, AND
+          // — audio is NOT currently playing another sentence (let audio.ended handle it)
+          const shouldLoad =
             s.audioUrl &&
             s.sentenceStatus === 'completed' &&
-            audioLoadedForSent.current !== sentenceIdx
-          ) {
-            loadSentenceAudio(seg, sentenceIdx, s.audioUrl, 0);
-          } else if (!s.audioUrl || s.sentenceStatus !== 'completed') {
-            // Sentence not ready yet — pause audio, keep display updated
-            if (audioRef.current && !audioRef.current.paused) {
-              audioRef.current.pause();
-            }
+            audioLoadedForSent.current !== sentenceIdx &&
+            !audioPlaying; // ← don't cut off a playing sentence
+
+          if (shouldLoad) {
+            loadSentenceAudio(seg, sentenceIdx, s.audioUrl!, 0);
           }
         } else {
-          // Between sentences — no match
-          if (currentSentIdxRef.current >= 0) {
-            audioRef.current?.pause();
+          // Between sentences — silence only if audio isn't already playing
+          if (currentSentIdxRef.current >= 0 && !audioPlaying) {
             currentSentIdxRef.current  = -1;
             audioLoadedForSent.current = -1;
             setCurrentSentenceIdx(-1);
@@ -775,14 +779,14 @@ export default function Home() {
                     </div>
                   </div>
                   <div className="flex-1 min-h-[2.5rem] flex items-center">
-                    <AnimatePresence mode="wait">
+                    <AnimatePresence mode="sync">
                       {currentSentence ? (
                         <motion.p
-                          key={currentSentence}
-                          initial={{ opacity: 0, y: 4 }}
+                          key={currentSentenceIdx}
+                          initial={{ opacity: 0, y: 3 }}
                           animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: -4 }}
-                          transition={{ duration: 0.2 }}
+                          exit={{ opacity: 0, y: -3 }}
+                          transition={{ duration: 0.08 }}
                           className="text-white text-base leading-relaxed font-medium text-right w-full"
                         >
                           {currentSentence}
@@ -793,6 +797,7 @@ export default function Home() {
                           initial={{ opacity: 0 }}
                           animate={{ opacity: 1 }}
                           exit={{ opacity: 0 }}
+                          transition={{ duration: 0.08 }}
                           className="text-slate-500 text-sm text-right w-full"
                         >
                           {isWaitingForProcess ? processingProgress || 'جاري التحضير...' : 'في انتظار بدء الكلام...'}

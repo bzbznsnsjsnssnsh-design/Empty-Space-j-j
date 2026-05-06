@@ -469,16 +469,21 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
         const ttsDuration      = await getAudioDuration(ttsRaw);
         if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
 
+        // Never speed up — only allow gentle slowdown if TTS is much shorter
+        // than original (fills silence). If TTS is longer, play at natural speed.
         const originalDuration = Math.max(0.1, ws.end - ws.start);
         const rawAtempo        = ttsDuration / originalDuration;
-        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+        // atempo < 1 means audio is shorter than original → slow it down slightly
+        // atempo >= 1 means audio is longer → play at natural speed (no speedup)
+        const slowdownOnly     = Math.min(1.0, Math.max(MIN_ATEMPO, rawAtempo));
 
-        logger.info({ jobId, i, originalDuration, ttsDuration, clampedAtempo }, "Sentence atempo");
+        logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, slowdownOnly }, "Sentence timing");
 
         let usedPath = ttsRaw;
-        if (Math.abs(clampedAtempo - 1.0) > 0.04) {
+        // Only apply atempo when slowing down (never speed up)
+        if (slowdownOnly < 0.96) {
           try {
-            await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
+            await applyAtempo(ttsRaw, slowdownOnly, ttsFinal);
             if (existsSync(ttsFinal)) {
               usedPath = ttsFinal;
               try { await unlink(ttsRaw); } catch {}
