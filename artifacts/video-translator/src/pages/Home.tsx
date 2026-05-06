@@ -535,6 +535,53 @@ export default function Home() {
 
   useEffect(() => () => stopSyncLoop(), [stopSyncLoop]);
 
+  // ── Instant sentence transition via audio.ended ────────────────────────────
+  // When a sentence finishes playing, immediately load the next one
+  // WITHOUT waiting for the 250ms sync loop tick — zero gap between sentences.
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const onEnded = () => {
+      const seg    = playingSegRef.current;
+      const curIdx = currentSentIdxRef.current;
+      if (seg < 0 || curIdx < 0) return;
+
+      const job = jobsRef.current.get(seg);
+      if (!job?.sentences) return;
+
+      const nextIdx = curIdx + 1;
+
+      // Within same segment
+      if (nextIdx < job.sentences.length) {
+        const next = job.sentences[nextIdx];
+        if (next?.audioUrl && next.sentenceStatus === 'completed') {
+          // Reset so sync loop won't skip it
+          audioLoadedForSent.current = -1;
+          loadSentenceAudio(seg, nextIdx, next.audioUrl, 0);
+        }
+        // If next sentence not ready yet, sync loop will pick it up
+        // as soon as it completes (audioLoadedForSent check)
+        return;
+      }
+
+      // Last sentence of segment — try next segment
+      const step    = stepRef.current;
+      const nextSeg = seg + step;
+      const nextJob = jobsRef.current.get(nextSeg);
+      if (nextJob?.sentences?.length) {
+        const firstSent = nextJob.sentences[0];
+        if (firstSent?.audioUrl && firstSent.sentenceStatus === 'completed') {
+          audioLoadedForSent.current = -1;
+          loadSentenceAudio(nextSeg, 0, firstSent.audioUrl, 0);
+        }
+      }
+    };
+
+    audio.addEventListener('ended', onEnded);
+    return () => audio.removeEventListener('ended', onEnded);
+  }, [loadSentenceAudio]);
+
   const handleSaveCookies = async () => {
     if (!cookieText.trim()) return;
     setCookiesSaving(true);
@@ -672,7 +719,7 @@ export default function Home() {
                   opts={{
                     width: '100%',
                     height: '100%',
-                    playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 0, disablekb: 1 },
+                    playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 1 },
                   }}
                   className="w-full h-full"
                 />

@@ -51,19 +51,35 @@ def transcribe(audio_path: str, model_size: str = "tiny", return_json: bool = Fa
 
     print("[pipeline] model loaded — VAD + transcribing...", file=sys.stderr)
 
-    segments, info = model.transcribe(
-        audio_path,
-        beam_size=5,
-        language="en",
-        condition_on_previous_text=True,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={
-            "min_silence_duration_ms": 250,
-            "speech_pad_ms": 150,
-            "threshold": 0.38,
-        },
-    )
+    def run_transcription(use_vad: bool, threshold: float = 0.28):
+        segs, inf = model.transcribe(
+            audio_path,
+            beam_size=5,
+            best_of=5,
+            language=None,  # auto-detect language
+            condition_on_previous_text=True,
+            word_timestamps=True,
+            vad_filter=use_vad,
+            vad_parameters={
+                "min_silence_duration_ms": 500,
+                "speech_pad_ms": 200,
+                "threshold": threshold,
+            } if use_vad else {},
+        )
+        return list(segs), inf
+
+    # First attempt: VAD enabled with lower threshold (catches quiet speech)
+    segments_list, info = run_transcription(use_vad=True, threshold=0.28)
+
+    # Fallback 1: even lower threshold if too few results
+    if len(segments_list) == 0:
+        print("[pipeline] retry with threshold=0.15", file=sys.stderr)
+        segments_list, info = run_transcription(use_vad=True, threshold=0.15)
+
+    # Fallback 2: no VAD at all
+    if len(segments_list) == 0:
+        print("[pipeline] retry without VAD", file=sys.stderr)
+        segments_list, info = run_transcription(use_vad=False)
 
     print(
         f"[pipeline] lang={info.language} prob={info.language_probability:.2f}",
@@ -74,7 +90,7 @@ def transcribe(audio_path: str, model_size: str = "tiny", return_json: bool = Fa
     all_texts = []
     total_words = 0
 
-    for seg in segments:
+    for seg in segments_list:
         raw = seg.text.strip()
         if not raw:
             continue

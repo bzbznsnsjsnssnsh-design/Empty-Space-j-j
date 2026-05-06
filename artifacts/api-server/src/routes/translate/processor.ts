@@ -453,8 +453,18 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
         const ttsRaw   = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
         const ttsFinal = join(tmpDir, `${jobId}-s${i}-final.mp3`);
 
-        await synthesizeEdgeTTS(arabicText, voice, 1.0, ttsRaw);
-        if (!existsSync(ttsRaw)) throw new Error("فشل توليد الصوت");
+        // TTS with up to 3 retries
+        let ttsOk = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await synthesizeEdgeTTS(arabicText, voice, 1.0, ttsRaw);
+            if (existsSync(ttsRaw)) { ttsOk = true; break; }
+          } catch (ttsErr: any) {
+            logger.warn({ jobId, i, attempt, err: ttsErr?.message }, "TTS attempt failed");
+            if (attempt < 2) await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
+          }
+        }
+        if (!ttsOk) throw new Error("فشل توليد الصوت بعد 3 محاولات");
 
         const ttsDuration      = await getAudioDuration(ttsRaw);
         if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
