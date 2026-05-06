@@ -44,7 +44,7 @@ if (ytDlpBinDir && !process.env.PATH?.includes(ytDlpBinDir)) {
 
 const SEGMENT_DURATION = 60;
 const MIN_ATEMPO = 0.8;
-const MAX_ATEMPO = 3.0;
+const MAX_ATEMPO = 2.0;
 
 function isOpenAIConfigured(): boolean {
   const key = process.env.AI_INTEGRATIONS_OPENAI_API_KEY || "";
