@@ -44,7 +44,7 @@ if (ytDlpBinDir && !process.env.PATH?.includes(ytDlpBinDir)) {
 
 const SEGMENT_DURATION = 60;
 const MIN_ATEMPO = 0.8;
-const MAX_ATEMPO = 2.0;
+const MAX_ATEMPO = 3.0;
 
 function isOpenAIConfigured(): boolean {
   const key = process.env.AI_INTEGRATIONS_OPENAI_API_KEY || "";
@@ -471,8 +471,7 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
         const originalDuration = Math.max(0.1, ws.end - ws.start);
         const rawAtempo        = ttsDuration / originalDuration;
-        // +0.2 boost above the sync-calculated speed (user preference)
-        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo + 0.2));
+        const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
 
         logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo }, "Sentence atempo");
 
