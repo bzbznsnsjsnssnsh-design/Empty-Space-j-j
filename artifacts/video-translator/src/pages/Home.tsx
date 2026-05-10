@@ -3,7 +3,7 @@ import YouTube from 'react-youtube';
 import {
   Play, Square, Youtube, Volume2, Loader2, CheckCircle2,
   Cookie, ChevronDown, ChevronUp, Trash2, Globe, BookOpen,
-  SkipBack, SkipForward, Clock, Mic,
+  SkipBack, SkipForward, Clock, Mic, Maximize2, Video,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -131,10 +131,11 @@ const TRANSLATION_ENGINES: { value: TranslationEngine; label: string; descriptio
 // ─── Component ────────────────────────────────────────────────────────────────
 export default function Home() {
   const { toast } = useToast();
-  const { url, setUrl, videoId, isValid } = useYoutubeUrl();
+  const { url, setUrl, videoId, directVideoUrl, isValid } = useYoutubeUrl();
 
   // ── refs ──────────────────────────────────────────────────────────────────
   const ytRef               = useRef<any>(null);
+  const videoRef            = useRef<HTMLVideoElement>(null); // HTML5 player for direct URLs
   const audioRef            = useRef<HTMLAudioElement>(null);
   const jobsRef             = useRef<Map<number, SegJob>>(new Map());
   const activeSegRef        = useRef<number>(-1);
@@ -144,13 +145,14 @@ export default function Home() {
   const lastRetryRef        = useRef<Map<number, number>>(new Map());
   const stepRef             = useRef<number>(SEGMENT_STEP);
   const lastVideoTimeRef    = useRef<number>(-1);
+  const lastSeekCheckRef    = useRef<number>(-1);  // for seek detection
   const playingSegRef       = useRef<number>(-1);
-  const currentSentIdxRef    = useRef<number>(-1);  // sentence currently shown on display
-  const audioLoadedForSent   = useRef<number>(-1);  // sentence whose audio is loaded/playing
-  const videoSentIdxRef      = useRef<number>(-1);  // sentence index from video position (for catch-up)
-  const pendingNextSentRef   = useRef<number>(-1);  // next sentence index to load when it becomes ready
-  const currentSentTextRef   = useRef<string | null>(null); // avoids stale closures
-  const navGraceRef          = useRef<number>(0);   // timestamp until nav grace is active
+  const currentSentIdxRef    = useRef<number>(-1);
+  const audioLoadedForSent   = useRef<number>(-1);
+  const videoSentIdxRef      = useRef<number>(-1);
+  const pendingNextSentRef   = useRef<number>(-1);
+  const currentSentTextRef   = useRef<string | null>(null);
+  const navGraceRef          = useRef<number>(0);
   const pendingCanplayRef   = useRef<(() => void) | null>(null);
   const syncLoopRef         = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -252,9 +254,9 @@ export default function Home() {
   // Much simpler than before: just swap audio file + seek video + nav grace.
   // No correctDrift, no jumpGrace complex phases, no targetSentenceVideoTimeRef.
   const jumpToSentence = useCallback((delta: 1 | -1) => {
-    const yt  = ytRef.current;
     const seg = playingSegRef.current;
-    if (!yt || seg < 0) return;
+    if (seg < 0) return;
+    if (!ytRef.current && !videoRef.current) return;
 
     const job = jobsRef.current.get(seg);
     if (!job?.sentences || job.sentences.length === 0) return;
@@ -266,16 +268,15 @@ export default function Home() {
     const target = job.sentences[targetIdx];
     if (!target?.audioUrl || target.sentenceStatus !== 'completed') return;
 
-    // 1. Switch audio immediately to target sentence
     loadSentenceAudio(seg, targetIdx, target.audioUrl, 0);
-
-    // 2. Block auto-switching in sync loop for NAV_GRACE_MS
-    //    so the sync loop doesn't switch back while video is still
-    //    at the keyframe before the target sentence
     navGraceRef.current = Date.now() + NAV_GRACE_MS;
 
-    // 3. Seek video to target sentence start
-    yt.seekTo(seg + target.videoStart, true);
+    const seekTime = seg + target.videoStart;
+    if (videoRef.current) videoRef.current.currentTime = seekTime;
+    else ytRef.current?.seekTo(seekTime, true);
+
+    // Reset seek detector so the jump doesn't trigger seek-reset logic
+    lastSeekCheckRef.current = seekTime;
   }, [loadSentenceAudio]);
 
   // ── YouTube event handlers ─────────────────────────────────────────────────
@@ -311,10 +312,30 @@ export default function Home() {
   const startSyncLoop = useCallback(() => {
     if (syncLoopRef.current) clearInterval(syncLoopRef.current);
     syncLoopRef.current = setInterval(() => {
-      const yt = ytRef.current;
-      if (!yt) return;
+      // Support both YouTube player and HTML5 video element
+      const videoTime = videoRef.current
+        ? videoRef.current.currentTime
+        : (ytRef.current?.getCurrentTime?.() ?? 0);
 
-      const videoTime = yt.getCurrentTime?.() ?? 0;
+      if (!ytRef.current && !videoRef.current) return;
+
+      // ── Seek detection: reset audio when user jumps >3s ───────────────────
+      const lastSC = lastSeekCheckRef.current;
+      if (lastSC >= 0 && Math.abs(videoTime - lastSC) > 3.0) {
+        const aud = audioRef.current;
+        if (aud) { aud.pause(); aud.playbackRate = 1.0; }
+        audioLoadedForSent.current  = -1;
+        pendingNextSentRef.current  = -1;
+        currentSentIdxRef.current   = -1;
+        currentSentTextRef.current  = null;
+        setCurrentSentenceIdx(-1);
+        setCurrentSentence(null);
+        lastSeekCheckRef.current    = videoTime;
+        lastVideoTimeRef.current    = videoTime;
+        return;
+      }
+      lastSeekCheckRef.current = videoTime;
+
       const step      = stepRef.current;
       const seg       = getSegStart(videoTime, step);
 
@@ -400,6 +421,26 @@ export default function Home() {
           if (a && a.src && !a.ended && a.paused) a.play().catch(() => {});
         }
 
+        // ── Real-time playbackRate: keep audio in sync with video ──────────
+        // Adjust audio.playbackRate proportionally to the gap between
+        // video progress and audio progress within the current sentence.
+        if (audioActive && audio) {
+          const sentInfo = job.sentences[audioLoadedForSent.current];
+          if (sentInfo) {
+            const videoProgress = Math.max(0, (videoTime - seg) - sentInfo.videoStart);
+            const audioProgress = audio.currentTime;
+            const error = videoProgress - audioProgress; // + = video ahead, - = audio ahead
+            if (Math.abs(error) > 0.08) {
+              const newRate = Math.max(0.65, Math.min(2.0, 1.0 + 0.45 * error));
+              if (Math.abs((audio.playbackRate || 1.0) - newRate) > 0.04) {
+                audio.playbackRate = newRate;
+              }
+            } else if (Math.abs((audio.playbackRate || 1.0) - 1.0) > 0.04) {
+              audio.playbackRate = 1.0; // back to natural speed in dead zone
+            }
+          }
+        }
+
       } else {
         // Between sentences — pause audio and clear display
         if (currentSentIdxRef.current >= 0) {
@@ -470,11 +511,13 @@ export default function Home() {
 
   // ── Main translation loop ──────────────────────────────────────────────────
   const startTranslation = useCallback(async () => {
-    if (!ytRef.current || !isValid || !selectedVoice) return;
+    if (!isValid || !selectedVoice) return;
+    if (!ytRef.current && !videoRef.current) return;
 
     stopRequestedRef.current    = false;
     waitingRef.current          = false;
     lastVideoTimeRef.current    = -1;
+    lastSeekCheckRef.current    = -1;
     playingSegRef.current       = -1;
     currentSentIdxRef.current   = -1;
     audioLoadedForSent.current  = -1;
@@ -493,14 +536,19 @@ export default function Home() {
     setCurrentSentence(null);
     setCurrentSentenceIdx(-1);
 
-    const dur  = ytRef.current.getDuration() || duration;
+    const getVT   = () => videoRef.current ? videoRef.current.currentTime : (ytRef.current?.getCurrentTime() ?? 0);
+    const getDur  = () => videoRef.current ? (videoRef.current.duration || 0) : (ytRef.current?.getDuration() || 0);
+    const pauseV  = () => { if (videoRef.current) videoRef.current.pause(); else ytRef.current?.pauseVideo(); };
+    const playV   = () => { if (videoRef.current) videoRef.current.play().catch(() => {}); else ytRef.current?.playVideo(); };
+
+    const dur  = getDur() || duration;
     const step = stepRef.current;
 
     startSyncLoop();
 
     const runLoop = async () => {
       while (!stopRequestedRef.current) {
-        const videoTime = ytRef.current?.getCurrentTime() ?? 0;
+        const videoTime = getVT();
         const seg       = getSegStart(videoTime, step);
 
         if (seg !== activeSegRef.current) {
@@ -532,7 +580,7 @@ export default function Home() {
           if (!waitingRef.current) {
             waitingRef.current = true;
             setIsWaitingForProcess(true);
-            ytRef.current?.pauseVideo();
+            pauseV();
             if (audioRef.current) audioRef.current.pause();
           }
           if (freshJob?.progress) setProcessingProgress(freshJob.progress);
@@ -541,14 +589,14 @@ export default function Home() {
           if (waitingRef.current) {
             waitingRef.current = false;
             setIsWaitingForProcess(false);
-            ytRef.current?.playVideo();
+            playV();
           }
           // Sync loop handles audio switching — no need to load audio here
         } else if (freshJob.status === 'failed') {
           if (waitingRef.current && (kickCountRef.current.get(seg) ?? 0) > MAX_RETRIES) {
             waitingRef.current = false;
             setIsWaitingForProcess(false);
-            ytRef.current?.playVideo();
+            playV();
           }
         }
 
@@ -574,8 +622,9 @@ export default function Home() {
     setIsWaitingForProcess(false);
     setCurrentSentence(null);
     setCurrentSentenceIdx(-1);
-    if (ytRef.current) ytRef.current.pauseVideo();
-    if (audioRef.current) { audioRef.current.pause(); audioRef.current.src = ''; }
+    if (videoRef.current) videoRef.current.pause();
+    else if (ytRef.current) ytRef.current.pauseVideo();
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current.playbackRate = 1.0; audioRef.current.src = ''; }
     activeSegRef.current        = -1;
     playingSegRef.current       = -1;
     currentSentIdxRef.current   = -1;
@@ -583,10 +632,26 @@ export default function Home() {
     currentSentTextRef.current  = null;
     videoSentIdxRef.current     = -1;
     pendingNextSentRef.current  = -1;
+    lastSeekCheckRef.current    = -1;
     setActiveSeg(-1);
   }, [stopSyncLoop]);
 
   useEffect(() => () => stopSyncLoop(), [stopSyncLoop]);
+
+  // ── HTML5 video event handlers ─────────────────────────────────────────────
+  // Reset seek detector when the user seeks in the HTML5 player
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+
+    const onSeeked = () => {
+      // Let the sync loop handle the rest; just reset the seek check baseline
+      lastSeekCheckRef.current = vid.currentTime;
+    };
+
+    vid.addEventListener('seeked', onSeeked);
+    return () => vid.removeEventListener('seeked', onSeeked);
+  }, [directVideoUrl]); // re-attach when URL changes
 
   // ── audio.ended — PRIMARY sentence advancement driver ─────────────────────
   // When a sentence's audio finishes, immediately load the next one.
@@ -688,9 +753,12 @@ export default function Home() {
 
           {/* URL */}
           <div className="space-y-1.5">
-            <label className="text-xs text-slate-400 font-medium">رابط يوتيوب</label>
+            <label className="text-xs text-slate-400 font-medium flex items-center gap-1.5">
+              {videoId ? <Youtube className="w-3.5 h-3.5 text-red-400" /> : <Video className="w-3.5 h-3.5 text-blue-400" />}
+              رابط الفيديو
+            </label>
             <Input
-              placeholder="https://youtube.com/watch?v=..."
+              placeholder="https://youtube.com/watch?v=... أو رابط مباشر (mp4، pixeldrain...)"
               value={url}
               onChange={e => setUrl(e.target.value)}
               className="bg-slate-800 border-slate-700 text-slate-100 placeholder:text-slate-500 text-left"
@@ -706,6 +774,17 @@ export default function Home() {
                 >
                   <Youtube className="w-3.5 h-3.5 text-red-400 mt-0.5 shrink-0" />
                   <span className="text-xs text-slate-300 leading-relaxed line-clamp-2">{videoTitle}</span>
+                </motion.div>
+              )}
+              {directVideoUrl && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="flex items-start gap-2 bg-blue-900/20 rounded-lg px-3 py-2 border border-blue-700/40"
+                >
+                  <Video className="w-3.5 h-3.5 text-blue-400 mt-0.5 shrink-0" />
+                  <span className="text-xs text-blue-300 leading-relaxed break-all">{directVideoUrl}</span>
                 </motion.div>
               )}
             </AnimatePresence>
@@ -767,23 +846,49 @@ export default function Home() {
 
         </Card>
 
-        {/* YouTube Player */}
+        {/* Video Player (YouTube or HTML5) */}
         {isValid && (
           <Card className="bg-slate-900/50 border-slate-800/60 overflow-hidden">
             <div className="relative w-full" style={{ paddingBottom: '56.25%' }}>
               <div className="absolute inset-0">
-                <YouTube
-                  videoId={videoId!}
-                  onReady={handleYtReady}
-                  onStateChange={handleYtStateChange}
-                  opts={{
-                    width: '100%',
-                    height: '100%',
-                    playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 1 },
-                  }}
-                  className="w-full h-full"
-                />
+                {videoId ? (
+                  /* ── YouTube player ── */
+                  <YouTube
+                    videoId={videoId}
+                    onReady={handleYtReady}
+                    onStateChange={handleYtStateChange}
+                    opts={{
+                      width: '100%',
+                      height: '100%',
+                      playerVars: { autoplay: 0, controls: 1, rel: 0, playsinline: 1, fs: 1 },
+                    }}
+                    className="w-full h-full"
+                  />
+                ) : directVideoUrl ? (
+                  /* ── HTML5 direct video player ── */
+                  <video
+                    ref={videoRef}
+                    src={directVideoUrl}
+                    controls
+                    controlsList="nodownload"
+                    playsInline
+                    preload="metadata"
+                    className="w-full h-full object-contain bg-black"
+                    style={{ outline: 'none' }}
+                  />
+                ) : null}
               </div>
+
+              {/* Fullscreen button */}
+              {directVideoUrl && (
+                <button
+                  onClick={() => videoRef.current?.requestFullscreen?.()}
+                  className="absolute bottom-2 left-2 z-20 p-1.5 rounded-md bg-black/60 hover:bg-black/80 text-white transition-colors"
+                  title="ملء الشاشة"
+                >
+                  <Maximize2 className="w-4 h-4" />
+                </button>
+              )}
 
               {/* Waiting overlay */}
               <AnimatePresence>
@@ -898,7 +1003,7 @@ export default function Home() {
         </AnimatePresence>
 
         {/* Control Button */}
-        {isValid && ytReady && (
+        {isValid && (ytReady || !!directVideoUrl) && (
           <div className="flex gap-3">
             {!isRunning ? (
               <Button
