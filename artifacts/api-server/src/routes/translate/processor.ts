@@ -115,10 +115,17 @@ interface ProcessOptions {
   forceAudioExtraction?: boolean;
 }
 
+interface WhisperWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
 interface WhisperSentence {
   start: number;
   end: number;
   text: string;
+  words?: WhisperWord[];
 }
 
 function cleanYouTubeUrl(url: string): string {
@@ -269,6 +276,86 @@ async function applyAtempo(inputPath: string, rate: number, outputPath: string):
     "-filter:a", `atempo=${clamped.toFixed(4)}`,
     "-y", outputPath,
   ], { timeout: 30_000 });
+}
+
+// Apply atempo supporting rates > 2.0 via chained filters (ffmpeg limit is 0.5-2.0 per stage)
+async function applyAtempoChained(inputPath: string, rate: number, outputPath: string): Promise<void> {
+  const WORD_MAX = 4.0;
+  const clamped  = Math.min(WORD_MAX, Math.max(1.0, rate));
+  // Build chain: e.g. 3.5x = atempo=2.0,atempo=1.75
+  const stages: string[] = [];
+  let r = clamped;
+  while (r > 1.001) {
+    const stage = Math.min(2.0, r);
+    stages.push(`atempo=${stage.toFixed(4)}`);
+    r /= stage;
+  }
+  const filter = stages.length > 0 ? stages.join(",") : "atempo=1.0";
+  await execFileAsync("ffmpeg", [
+    "-i", inputPath,
+    "-filter:a", filter,
+    "-y", outputPath,
+  ], { timeout: 30_000 });
+}
+
+// Strip leading + trailing silence from a word audio file (removes Edge TTS padding)
+async function stripWordSilence(inputPath: string, outputPath: string): Promise<void> {
+  try {
+    const filter = [
+      "silenceremove=start_periods=1:start_threshold=-38dB:start_duration=0.01",
+      "areverse",
+      "silenceremove=start_periods=1:start_threshold=-38dB:start_duration=0.01",
+      "areverse",
+    ].join(",");
+    await execFileAsync("ffmpeg", [
+      "-i", inputPath,
+      "-af", filter,
+      "-y", outputPath,
+    ], { timeout: 15_000 });
+  } catch {
+    // If silenceremove fails just copy the original
+    const data = await readFile(inputPath);
+    await writeFile(outputPath, data);
+  }
+}
+
+// Distribute original word durations proportionally across Arabic words
+function buildWordSlots(origWords: WhisperWord[], numArabic: number): number[] {
+  const n = origWords.length;
+  const slots: number[] = [];
+  for (let a = 0; a < numArabic; a++) {
+    const origStart = (a / numArabic) * n;
+    const origEnd   = ((a + 1) / numArabic) * n;
+    let dur = 0;
+    for (let o = 0; o < n; o++) {
+      const overlap = Math.max(0, Math.min(o + 1, origEnd) - Math.max(o, origStart));
+      dur += overlap * Math.max(0, origWords[o].end - origWords[o].start);
+    }
+    slots.push(Math.max(0.08, dur)); // minimum 80ms per word
+  }
+  return slots;
+}
+
+// Concatenate multiple audio files into one using ffmpeg concat
+async function concatAudios(paths: string[], outputPath: string): Promise<void> {
+  if (paths.length === 1) {
+    const data = await readFile(paths[0]);
+    await writeFile(outputPath, data);
+    return;
+  }
+  const listPath = outputPath + ".list.txt";
+  const listContent = paths.map(p => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
+  await writeFile(listPath, listContent);
+  try {
+    await execFileAsync("ffmpeg", [
+      "-f", "concat", "-safe", "0",
+      "-i", listPath,
+      "-c:a", "libmp3lame", "-q:a", "4",
+      "-y", outputPath,
+    ], { timeout: 60_000 });
+  } finally {
+    try { await unlink(listPath); } catch {}
+  }
 }
 
 const whisperScriptPath = join(
@@ -491,43 +578,116 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
         const ttsRaw   = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
         const ttsFinal = join(tmpDir, `${jobId}-s${i}-final.mp3`);
 
-        // Prepare text: convert numbers to Arabic words for proper TTS pronunciation
-        const ttsText = prepareTextForTTS(arabicText);
+        // ── Per-word TTS with per-word timing sync ──────────────────────────
+        const origWords    = ws.words ?? [];
+        const arabicWords  = arabicText.split(/\s+/).filter(Boolean);
+        let   usedPath     = ttsRaw;
 
-        // TTS with up to 3 retries
-        let ttsOk = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            await synthesizeEdgeTTS(ttsText, voice, 1.0, ttsRaw);
-            if (existsSync(ttsRaw)) { ttsOk = true; break; }
-          } catch (ttsErr: any) {
-            logger.warn({ jobId, i, attempt, err: ttsErr?.message }, "TTS attempt failed");
-            if (attempt < 2) await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
-          }
-        }
-        if (!ttsOk) throw new Error("فشل توليد الصوت بعد 3 محاولات");
+        if (origWords.length >= 2 && arabicWords.length >= 1) {
+          // Build target duration for each Arabic word proportional to original timing
+          const slots = buildWordSlots(origWords, arabicWords.length);
 
-        const ttsDuration      = await getAudioDuration(ttsRaw);
-        if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
+          logger.info(
+            { jobId, i, origWords: origWords.length, arabicWords: arabicWords.length, slots: slots.map(s => +s.toFixed(2)) },
+            "Per-word slots"
+          );
 
-        const originalDuration = Math.max(0.1, ws.end - ws.start);
-        // Only speed up when TTS is longer than video window — never slow down
-        const rawAtempo     = ttsDuration / originalDuration;
-        const clampedAtempo = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+          const wordPaths: string[] = [];
+          for (let w = 0; w < arabicWords.length; w++) {
+            const wordText    = prepareTextForTTS(arabicWords[w]);
+            const targetDur   = slots[w];
+            const wordRaw     = join(tmpDir, `${jobId}-s${i}-w${w}-raw.mp3`);
+            const wordStrip   = join(tmpDir, `${jobId}-s${i}-w${w}-strip.mp3`);
+            const wordFinal   = join(tmpDir, `${jobId}-s${i}-w${w}-final.mp3`);
 
-        logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo, ttsText: ttsText.slice(0,60) }, "Sentence atempo");
-
-        let usedPath = ttsRaw;
-        // Only apply atempo when TTS needs to be sped up meaningfully (> 4%)
-        if (clampedAtempo > 1.04) {
-          try {
-            await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
-            if (existsSync(ttsFinal)) {
-              usedPath = ttsFinal;
-              try { await unlink(ttsRaw); } catch {}
+            // TTS this single word (up to 2 retries)
+            let wordOk = false;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                await synthesizeEdgeTTS(wordText, voice, 1.0, wordRaw);
+                if (existsSync(wordRaw)) { wordOk = true; break; }
+              } catch {
+                if (attempt < 1) await new Promise(r => setTimeout(r, 800));
+              }
             }
-          } catch (atempoErr: any) {
-            logger.warn({ jobId, i, err: atempoErr?.message }, "atempo failed, using raw");
+            if (!wordOk) {
+              // Fallback: generate silence placeholder
+              await execFileAsync("ffmpeg", [
+                "-f", "lavfi", "-i", `anullsrc=r=24000:cl=mono`,
+                "-t", String(targetDur),
+                "-q:a", "4", "-y", wordRaw,
+              ], { timeout: 10_000 });
+              wordPaths.push(wordRaw);
+              continue;
+            }
+
+            // Strip Edge TTS padding silence from both ends
+            await stripWordSilence(wordRaw, wordStrip);
+            try { await unlink(wordRaw); } catch {}
+
+            const wordTtsDur = await getAudioDuration(wordStrip);
+            if (wordTtsDur <= 0) { wordPaths.push(wordStrip); continue; }
+
+            // Apply per-word atempo (chained for >2x)
+            const wordAtempo = wordTtsDur / targetDur;
+            if (wordAtempo > 1.04) {
+              try {
+                await applyAtempoChained(wordStrip, wordAtempo, wordFinal);
+                if (existsSync(wordFinal)) {
+                  wordPaths.push(wordFinal);
+                  try { await unlink(wordStrip); } catch {}
+                } else {
+                  wordPaths.push(wordStrip);
+                }
+              } catch {
+                wordPaths.push(wordStrip);
+              }
+            } else {
+              wordPaths.push(wordStrip);
+            }
+          }
+
+          if (wordPaths.length > 0) {
+            await concatAudios(wordPaths, ttsFinal);
+            usedPath = ttsFinal;
+          } else {
+            throw new Error("فشل توليد صوت الكلمات");
+          }
+
+        } else {
+          // ── Fallback: sentence-level TTS (single word or no word timestamps) ──
+          const ttsText = prepareTextForTTS(arabicText);
+          let ttsOk = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await synthesizeEdgeTTS(ttsText, voice, 1.0, ttsRaw);
+              if (existsSync(ttsRaw)) { ttsOk = true; break; }
+            } catch (ttsErr: any) {
+              logger.warn({ jobId, i, attempt, err: ttsErr?.message }, "TTS attempt failed");
+              if (attempt < 2) await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
+            }
+          }
+          if (!ttsOk) throw new Error("فشل توليد الصوت بعد 3 محاولات");
+
+          const ttsDuration      = await getAudioDuration(ttsRaw);
+          if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
+
+          const originalDuration = Math.max(0.1, ws.end - ws.start);
+          const rawAtempo        = ttsDuration / originalDuration;
+          const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+
+          logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo }, "Sentence-level atempo fallback");
+
+          if (clampedAtempo > 1.04) {
+            try {
+              await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
+              if (existsSync(ttsFinal)) {
+                usedPath = ttsFinal;
+                try { await unlink(ttsRaw); } catch {}
+              }
+            } catch (atempoErr: any) {
+              logger.warn({ jobId, i, err: atempoErr?.message }, "atempo failed, using raw");
+            }
           }
         }
 

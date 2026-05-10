@@ -106,10 +106,20 @@ def transcribe(audio_path: str, model_size: str = "tiny", return_json: bool = Fa
             file=sys.stderr,
         )
 
+        words_list = []
+        if seg.words:
+            for w in seg.words:
+                words_list.append({
+                    "word": w.word.strip(),
+                    "start": round(w.start, 3),
+                    "end": round(w.end, 3),
+                })
+
         sentences.append({
             "start": round(seg.start, 3),
             "end": round(seg.end, 3),
             "text": cleaned,
+            "words": words_list,
         })
         all_texts.append(cleaned)
 
